@@ -26,13 +26,14 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from rl.train_env import (
-    NeTrainSimEnv,
-    TRAINS_FILE,
-    TRAINS_FILE_RETURN,
     LINKS_FILE,
     N_ACTIONS,
     TARGET_FRACTIONS,
+    TRAINS_FILE,
+    TRAINS_FILE_RETURN,
+    NeTrainSimEnv,
     action_label,
+    baseline_action_value,
 )
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -66,7 +67,7 @@ def run_constant_action(action: int, trains_file: str = TRAINS_FILE):
     terminated = truncated = False
     max_step_energy = 0.0
     while not (terminated or truncated):
-        _, _, terminated, truncated, _ = env.step(action)
+        _, _, terminated, truncated, _ = env.step([baseline_action_value(action)])
         max_step_energy = max(max_step_energy, env._last_step_energy_kwh)
     # energy = energy consumed, the quantity the RL optimises. Regenerated and net
     # energy are recorded for reporting only.
@@ -120,7 +121,7 @@ def main():
         )
         print(
             f"{action_label(a):>6}  {steps:>9,}  {energy:>13.2f}  {regenerated:>7.2f}  "
-            f"{net:>7.2f}  {max_e:>9.3f}  {str(arrived):>7}"
+            f"{net:>7.2f}  {max_e:>9.3f}  {arrived!s:>7}"
         )
 
     os.makedirs(RESULTS_DIR, exist_ok=True)

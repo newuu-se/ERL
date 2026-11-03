@@ -1,8 +1,9 @@
 # ERL — Efficient railway reinforcement learning
 
-Reinforcement learning for energy-optimal train driving. A **Tianshou PPO** agent sets the
-locomotive throttle (notch 0–8) along a real 75.1 km Uzbek rail route to minimise total
-trip energy while arriving inside the scheduled time window.
+Reinforcement learning for energy-optimal train driving. A **Tianshou PPO** agent
+continuously controls the target speed fraction (0.0–1.0 of the current speed limit)
+along a real 75.1 km Uzbek rail route to minimise trip energy while arriving inside the
+scheduled time window.
 
 The agent drives a modified build of **NeTrainSim**, a C++/Qt6 train simulator, one
 simulated second at a time over a JSON pipe. The physics is real: GOST resistance, true
@@ -16,13 +17,14 @@ grades and speed limits, no regenerative braking.
   rl/train.py            rl/train_env.py               NeTrainSim (C++)
  ┌──────────────┐       ┌──────────────────┐        ┌───────────────────┐
  │ PPO: choose  │──────>│ Gymnasium env:   │─stdin─>│ one train,        │
- │ notch 0–8    │       │ JSON bridge +    │  JSON  │ one second of     │
- │ from 9 obs   │<──────│ reward           │<stdout─│ physics per call  │
+ │ target 0–1   │       │ JSON bridge +    │  JSON  │ one second of     │
+ │ from 18 obs  │<──────│ reward           │<stdout─│ physics per call  │
  └──────────────┘       └──────────────────┘  JSON  └───────────────────┘
 ```
 
-The simulator is a **separate process**. Python launches it, sends `{"notch": 6}`, and reads
-back a state line prefixed `NTS_JSON `. Training runs 8 such subprocesses in parallel.
+The simulator is a **separate process**. Python launches it, sends a coast command for
+target 0 or a target-speed fraction for positive actions, and reads back a state line
+prefixed `NTS_JSON `. Training runs 8 such subprocesses in parallel.
 
 This repository is **only the RL layer**. The simulator and the route data live in their
 own repositories and are *referenced*, not vendored:
@@ -134,14 +136,14 @@ check_env(NeTrainSimEnv()); print('OK')
 This launches the simulator, runs a few steps, and checks the Gymnasium contract. It must
 print `OK`. If it fails here, the problem is the build or the data paths — not the RL code.
 
-## 5. Measure the constant-notch baseline
+## 5. Measure the constant-target baseline
 
 ```bash
 python rl/run_baselines.py                  # → results/baselines_forward.json
 python rl/run_baselines.py --return-trip    # → results/baselines_return.json
 ```
 
-This drives the train at each fixed notch 1–8 and records trip time and energy.
+This drives the train at fixed target-speed fractions and records trip time and energy.
 It is the frontier the learned policy has to beat, and every later figure references it.
 
 ## 6. ⏸️ Set the deadline from those numbers — do not skip
@@ -183,7 +185,7 @@ python rl/train_return.py 2>&1 | tee logs/train_return_$(date +%Y%m%d_%H%M%S).lo
 ## 8. Evaluate and plot
 
 ```bash
-python rl/evaluate.py --stochastic                  # → results/notch_profile_stochastic.csv
+python rl/evaluate.py --stochastic                  # → results/action_profile_stochastic.csv
 python rl/evaluate.py --stochastic --return-trip    # → results/return/…
 python rl/make_plots.py                             # → results/plots/*.png + *.pdf
 ```
@@ -200,11 +202,11 @@ produces them, so running it early is safe and tells you what is left to do.
 
 | File                  | Purpose                                                                          |
 |-----------------------|----------------------------------------------------------------------------------|
-| `rl/train_env.py`     | Gymnasium env: subprocess bridge, 9-feature observation, reward                  |
+| `rl/train_env.py`     | Gymnasium env: subprocess bridge, 18-feature observation, continuous action, reward |
 | `rl/train.py`         | PPO training. `build_policy()` is shared with evaluation so the two cannot drift |
 | `rl/train_return.py`  | Same trainer, reverse trip                                                       |
 | `rl/evaluate.py`      | Load a checkpoint, run one episode, export position/speed/notch/energy           |
-| `rl/run_baselines.py` | Measure the constant-notch energy/time frontier → JSON                           |
+| `rl/run_baselines.py` | Measure the constant-target energy/time frontier → JSON                          |
 | `rl/make_plots.py`    | The four figures below. Reads every number from a file — no pasted constants     |
 | `rl/reward_theory.py` | Closed-form analysis of the reward coefficients (not in the default flow)        |
 
@@ -219,7 +221,7 @@ Each answers one question, in the order you would ask them:
 |--------------------------------|-------------------------------------------------------------------------------------|
 | `fig_training_progress_<trip>` | **Did training work?** Reward, trip energy, trip time and arrival rate over the run |
 | `fig_energy_time_tradeoff`     | **Is the policy good?** The constant-notch frontier with the policy on it           |
-| `fig_speed_profile_<trip>`     | **What does it do?** Speed vs limit, chosen notch, and the terrain driving it       |
+| `fig_speed_profile_<trip>`     | **What does it do?** Speed vs limit and the terrain driving it                     |
 | `fig_energy_usage_<trip>`      | **Where does the energy go?** Cumulative energy and kWh/km against grade            |
 
 If panel (b) of the training figure does not fall and panel (d) does not rise toward
@@ -272,7 +274,7 @@ r = −3.0 · energy_kwh                        # the objective
   − 1.0 · overspeed_mps                      # safety net; the sim also caps speed
   + 200   on arrival
   − 1500  on timeout
-  − 0.15 · |Δnotch|                          # once per decision, smoothness
+  − 0.15 · |Δtarget fraction|                # once per decision, smoothness
 ```
 
 Three design choices carry most of the weight, each learned the hard way:
@@ -290,7 +292,7 @@ Actions repeat for **15 simulated seconds**, cutting decisions per episode rough
 and making credit assignment tractable.
 
 `rl/reward_theory.py` checks the pace weight analytically rather than by trial: for a
-constant-notch policy the discounted return is linear in `w_P`, and the eco notch becomes
+constant-target policy the discounted return is linear in `w_P`, and the eco target becomes
 reward-optimal above `w_P* = 0.44` on the forward trip and `0.57` on the return trip. The
 chosen `w_P = 2` therefore sits well inside the regime where the reward's optimum is the
 operating point we actually want.

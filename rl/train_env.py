@@ -12,13 +12,13 @@ The agent chooses a target speed, not a notch: NeTrainSim's own driver model
 picks the throttle needed to reach and hold min(speed limit, target). Coasting
 cuts traction to zero and lets the train roll on resistance and grade.
 
-Observation space (23 floats):
+Observation space (18 floats):
   [speed, position, grade, curvature, energy, speed_limit,
    time_frac, behind_frac, acceleration,
    notch (the notch the simulator chose last step, / notch_max),
    grade_ahead x3 (mean over the next 0.5/1/2 km),
    speed_limit_min_ahead x3 (lowest limit over the next 0.5/1/2 km),
-   previous action one-hot x7]
+   previous continuous action, has_previous_action]
 
 time_frac and behind_frac make the schedule visible: the pace-penalty reward
 depends on the step counter, so without a time feature the reward would be a
@@ -31,11 +31,13 @@ Energy: everything the RL uses — the reward, the energy observation and the
 episode total — is energy CONSUMED. Regenerated energy is never credited; it is
 only reported at the end of a trip, together with net = consumed - regenerated.
 
-Action space: Discrete(7) — 0 = coast, 1-6 = target 50/60/70/80/90/100 % of
-the current speed limit (see TARGET_FRACTIONS)
+Action space: one continuous value in [0, 1]. Zero coasts; a positive value
+sets the target speed to that fraction of the current speed limit.
 """
 
+import csv
 import json
+import math
 import os
 import platform as _platform
 import queue
@@ -47,10 +49,9 @@ from typing import Any
 import gymnasium as gym
 import numpy as np
 from dotenv import load_dotenv
-from gymnasium.spaces import Box, Discrete
+from gymnasium.spaces import Box
 
 from rl.utils import read_links_file
-
 
 load_dotenv()
 
@@ -72,7 +73,7 @@ _BUILD = "linux" if _platform.system() == "Linux" else "mac"
 SIMULATOR_BIN = os.environ.get("NETRAINSIM_BIN", "")
 # Folder for the simulator's own files (one trainSummary_*.txt per trip). Unset →
 # NeTrainSim's default, ~/Documents/NeTrainSim.
-SIMULATOR_OUTPUT_DIR = os.environ.get("NETRAINSIM_OUTPUT_DIR", "")
+SIMULATOR_OUTPUT_DIR = os.environ.get("NETRAINSIM_OUTPUT_DIR", "res")
 
 # ACTIVE DATASET: real_data/ — 1503 nodes / 1502 links, 75,064 m.
 # Speed limits here are a near-continuous per-segment profile (960 distinct
@@ -116,23 +117,32 @@ CONTROL_INTERVAL = (
 # the prerequisite for learning terrain-aware speed modulation (1-second
 # control kept collapsing to a single near-constant notch).
 
-# Action table. Index 0 coasts (zero traction); the others hold a target speed
-# at that fraction of the current speed limit, re-read every simulator second so
-# the target follows the limit along the route. 1.0 = drive at the limit.
+# Reference targets used by baseline and reward-analysis scripts. The policy
+# itself acts on a continuous target fraction in [0, 1].
 TARGET_FRACTIONS = (None, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)
 N_ACTIONS = len(TARGET_FRACTIONS)
 
 
-def action_command(action: int) -> dict:
-    """The simulator command for an action index."""
+def baseline_action_value(action: int) -> float:
+    """Convert a reference-table index to the continuous environment action."""
     frac = TARGET_FRACTIONS[action]
-    return {"coast": True} if frac is None else {"target_frac": frac}
+    return 0.0 if frac is None else frac
 
 
 def action_label(action: int) -> str:
     """Short label for logs and plots: 'coast' or e.g. '70%'."""
     frac = TARGET_FRACTIONS[action]
     return "coast" if frac is None else f"{frac:.0%}"
+
+
+def continuous_action_label(action: float) -> str:
+    """Label a continuous target fraction for evaluation output."""
+    return "coast" if action <= 0.0 else f"{action:.0%}"
+
+
+def action_command(action: float) -> dict:
+    """The simulator command for a continuous target fraction."""
+    return {"coast": True} if action == 0.0 else {"target_frac": action}
 
 
 # ── Reward weights ──────────────────────────────────────────────────────────
@@ -179,14 +189,23 @@ W_PACE = _envf("RL_W_PACE", 2.0)  # per-step penalty per (fraction-of-route) BEH
 W_OVERSPEED = _envf(
     "RL_W_OVERSPEED", 1.0
 )  # per (m/s) over the link limit (sim hard-caps speed)
-W_SMOOTH = _envf("RL_W_SMOOTH", 0.15)  # penalty per |Δaction| between consecutive 15-s
-# decisions (one step = 10 % of the limit; coast→50 % counts as one step).
-# Tuned on notch control: 0.5 (+low entropy) collapsed to a constant notch; 0.15
-# was the middle ground. Re-tune for speed control.
-ARRIVAL_BONUS = _envf("RL_W_ARRIVAL_BONUS", 200.0)  # one-shot reward at terminus
-TIMEOUT_PENALTY = _envf(
-    "RL_W_TIMEOUT_PENALTY", 1500.0
-)  # large enough that giving up is never the best option
+W_SMOOTH = _envf("RL_W_SMOOTH", 0.15)  # penalty per unit change in target fraction
+# between consecutive decisions. This value was tuned for the previous discrete
+# action representation; re-tune for continuous speed control if needed.
+ONTIME_REWARD = _envf(
+    "RL_W_ONTIME", 0.01
+)  # per simulator second while at/before the deadline: small steady positive
+LATE_PENALTY_BASE = _envf(
+    "RL_W_LATE_BASE", 0.01
+)  # per second, scale of the post-deadline penalty
+LATE_PENALTY_TAU = _envf(
+    "RL_W_LATE_TAU", 1000.0
+)  # seconds past the deadline for the late penalty to grow by a factor of e
+ARRIVAL_BONUS = _envf("RL_W_ARRIVAL_BONUS", 10_000.0)  # one-shot reward at terminus
+TIMEOUT_PENALTY = _envf("RL_W_TIMEOUT_PENALTY", 1500.0)
+TRACE_ROOT = os.environ.get(
+    "RL_TRACE_DIR", ""
+)  # if set, every episode writes a CSV here
 
 # Ablation: when set, zero the two schedule features (time_frac, behind_frac) in
 # the observation, recreating the non-Markovian-reward failure mode for study.
@@ -224,27 +243,45 @@ _ACC_MAX = 2.0  # m/s². NeTrainSim's jerk limit keeps |acceleration| <= 2 per s
 _LOGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "logs")
 
 
+def pace_reward(step: int) -> float:
+    """Per-second schedule term. Time-based: a small positive reward up to the
+    deadline, then a penalty that grows exponentially with time past it.
+    Continuous at the deadline (the penalty starts at 0)."""
+    if step <= DEADLINE_STEPS:
+        return ONTIME_REWARD
+    late = step - DEADLINE_STEPS
+    return -LATE_PENALTY_BASE * math.expm1(min(late / LATE_PENALTY_TAU, 20.0))
+
+
 class NeTrainSimEnv(gym.Env):
     metadata = {"render_modes": []}
 
-    # All 23 features are normalized to roughly [-1, 1] or [0, 1] by _state_to_obs.
+    # All 18 features are normalized to roughly [-1, 1] or [0, 1] by _state_to_obs.
     # [speed, position, grade, curvature, energy, speed_limit, time_frac,
     #  behind_frac, acceleration, notch, grade_ahead x3, speed_limit_min_ahead x3,
-    #  previous action one-hot x7]
+    #  previous continuous action, has_previous_action]
     # energy is the energy consumed in the last step (never negative).
     observation_space = Box(
         low=np.array(
             [0.0, 0.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0]
-            + [-1.0] * 3 + [0.0] * 3 + [0.0] * N_ACTIONS,
+            + [-1.0] * 3
+            + [0.0] * 3
+            + [0.0, 0.0],
             dtype=np.float32,
         ),
         high=np.array(
             [2.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 1.0, 1.0, 1.0]
-            + [1.0] * 3 + [2.0] * 3 + [1.0] * N_ACTIONS,
+            + [1.0] * 3
+            + [2.0] * 3
+            + [1.0, 1.0],
             dtype=np.float32,
         ),
     )
-    action_space = Discrete(N_ACTIONS)  # 0 = coast, 1-6 = target fraction of the limit
+    action_space = Box(
+        low=np.array([0.0], dtype=np.float32),
+        high=np.array([1.0], dtype=np.float32),
+        dtype=np.float32,
+    )
 
     def __init__(self, trains_file: str = TRAINS_FILE):
         super().__init__()
@@ -261,11 +298,15 @@ class NeTrainSimEnv(gym.Env):
         self._episode_count: int = 0
         self._episode_start: float = 0.0
         self._episode_reward: float = 0.0
-        self._prev_action: int | None = None  # for the smoothness penalty and the obs
+        self._prev_action: float | None = None  # for the smoothness penalty and the obs
         # Evaluation only: when True, every simulator second is kept in self.trace
         # (rl/evaluate.py turns it into a per-second profile). Off during training.
         self.record_trace: bool = False
         self.trace: list[dict] = []
+        # One CSV per episode, one row per simulator second. RL_TRACE_DIR=traces/<run>
+        # writes to traces/<run>/<trip>/. Unset = no files.
+        trip_tag = os.path.splitext(os.path.basename(trains_file))[0]
+        self._trace_dir = os.path.join(TRACE_ROOT, trip_tag) if TRACE_ROOT else None
 
         if not os.path.isfile(SIMULATOR_BIN):
             raise FileNotFoundError(
@@ -309,20 +350,25 @@ class NeTrainSimEnv(gym.Env):
         # via index assignment, so any non-empty info dict causes a ValueError.
         return obs, {}
 
-    def step(self, action: int):
-        action = int(action)
-        if action < 0 or action >= N_ACTIONS:
-            raise ValueError(f"Action must be in [0, {N_ACTIONS - 1}], got {action}")
+    def step(self, action: np.ndarray):
+        action_array = np.asarray(action, dtype=np.float32)
+        if action_array.shape != (1,):
+            raise ValueError(f"Action must have shape (1,), got {action_array.shape}")
+        action_value = float(action_array[0])
+        if not np.isfinite(action_value) or not 0.0 <= action_value <= 1.0:
+            raise ValueError(
+                f"Action must be finite and in [0.0, 1.0], got {action_value}"
+            )
 
         # Action-change (smoothness) penalty, once per decision: discourages erratic
         # target jumping so the speed profile stays smooth/realistic. Skipped on the
         # first decision of an episode (no previous action to compare against).
         change_penalty = (
-            W_SMOOTH * abs(action - self._prev_action)
+            W_SMOOTH * abs(action_value - self._prev_action)
             if self._prev_action is not None
             else 0.0
         )
-        self._prev_action = action
+        self._prev_action = action_value
         self._episode_reward -= change_penalty
 
         # Coarse control (action repeat): hold the chosen action for CONTROL_INTERVAL
@@ -332,7 +378,7 @@ class NeTrainSimEnv(gym.Env):
         terminated = truncated = False
         step_energy_kwh = 0.0
         for _ in range(CONTROL_INTERVAL):
-            r, terminated, truncated, step_energy_kwh = self._sim_step(action)
+            r, terminated, truncated, step_energy_kwh = self._sim_step(action_value)
             total_reward += r
             if terminated or truncated:
                 break
@@ -341,18 +387,14 @@ class NeTrainSimEnv(gym.Env):
         # Empty info dict — tianshou 0.5.1 Batch rejects new keys via index assignment.
         return obs, float(total_reward), terminated, truncated, {}
 
-    def _sim_step(self, action: int):
+    def _sim_step(self, action: float):
         """Advance the simulator one second under the given action; return
         (reward, terminated, truncated, step_energy_kwh)."""
         state = self._send_command_and_read_state(action_command(action))
         self._last_state = state
         self._step_count += 1
-        if self.record_trace:
-            self.trace.append({"time_s": self._step_count, "action": action, **state})
 
-        # Energy CONSUMED this second: the change in the simulator's running
-        # consumed total. Its energy_kwh field is net of regeneration, so it is
-        # not used — regenerated energy is never credited to the agent.
+        # Energy CONSUMED this second (regeneration is never credited).
         consumed_cum = float(state["energy_consumed_kwh_cum"])
         step_energy_kwh = consumed_cum - self._cum_energy_kwh
         self._cum_energy_kwh = consumed_cum
@@ -361,35 +403,37 @@ class NeTrainSimEnv(gym.Env):
         max_speed = float(state["speed_limit_mps"])
         position_m = float(state["position_m"])
 
-        # Episode boundaries.
         terminated = bool(state["terminated"]) or position_m >= TOTAL_ROUTE_LENGTH_M
         truncated = self._step_count >= MAX_STEPS and not terminated
 
-        # Per-step pace penalty: penalize lagging the constant pace needed to reach
-        # the terminus by DEADLINE_STEPS. Zero when on/ahead of schedule, so the
-        # agent coasts freely where it has slack; lagging is penalized immediately.
-        target_pos_m = (self._step_count / DEADLINE_STEPS) * TOTAL_ROUTE_LENGTH_M
-        behind_frac = max(0.0, target_pos_m - position_m) / TOTAL_ROUTE_LENGTH_M
-        pace_penalty = W_PACE * behind_frac
-
-        # Over-speed penalty: safety net only (sim hard-caps speed at the limit).
+        pace_term = pace_reward(self._step_count)
         speed_over_penalty = W_OVERSPEED * max(0.0, speed_mps - max_speed)
 
-        reward = -W_ENERGY * step_energy_kwh - pace_penalty - speed_over_penalty
+        reward = -W_ENERGY * step_energy_kwh + pace_term - speed_over_penalty
         if terminated:
             reward += ARRIVAL_BONUS
         elif truncated:
             reward -= TIMEOUT_PENALTY
-
         self._episode_reward += reward
 
+        if self.record_trace or self._trace_dir:
+            self.trace.append(
+                {
+                    "time_s": self._step_count,
+                    "action": action,
+                    "step_energy_kwh": step_energy_kwh,
+                    "pace_reward": pace_term,
+                    "reward": reward,
+                    **state,
+                }
+            )
+
         if terminated or truncated:
+            if self._trace_dir:
+                self._write_trace(arrived=terminated)
             elapsed = time.time() - self._episode_start
             pct = 100.0 * position_m / TOTAL_ROUTE_LENGTH_M
             status = "✓ ARRIVED" if terminated else "✗ TIMEOUT"
-            # energy= is the energy consumed (what the reward uses). Regenerated and
-            # net energy are reported only, at the end: make_plots.py parses
-            # "energy=... kWh  reward=...", so they must not go in between.
             print(
                 f"[{status}]  ep={self._episode_count:>4d}"
                 f"  {self._step_count:>5,} steps"
@@ -403,6 +447,20 @@ class NeTrainSimEnv(gym.Env):
                 flush=True,
             )
         return reward, terminated, truncated, step_energy_kwh
+
+    def _write_trace(self, arrived: bool) -> None:
+        os.makedirs(self._trace_dir, exist_ok=True)
+        status = "arrived" if arrived else "timeout"
+        name = (
+            f"ep{self._episode_count:04d}_pid{os.getpid()}_{status}"
+            f"_{self._cum_energy_kwh:.0f}kWh.csv"
+        )
+        # union of keys, in first-seen order, in case any state field is missing on some rows
+        fields = list(dict.fromkeys(k for row in self.trace for k in row))
+        with open(os.path.join(self._trace_dir, name), "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fields, restval="")
+            writer.writeheader()
+            writer.writerows(self.trace)
 
     def close(self):
         if self._proc is None:
@@ -449,6 +507,7 @@ class NeTrainSimEnv(gym.Env):
             LINKS_FILE,
             "-t",
             self._trains_file,
+            # "-o res -s true -e true",
             "-p",
             "1.0",
             "-I",
@@ -535,7 +594,7 @@ class NeTrainSimEnv(gym.Env):
         behind_frac = max(0.0, target_pos - position) / TOTAL_ROUTE_LENGTH_M
         if ABLATE_TIME_FEATURES:
             # Non-Markov ablation: hide the clock from the policy (the reward still
-            # depends on it). Keeps the 23-dim shape so the network is unchanged.
+            # depends on it). Keeps the observation shape unchanged.
             time_frac = behind_frac = 0.0
         # Look-ahead along the path (the simulator reports 0.5/1/2 km windows):
         # what is coming decides whether coasting or holding speed pays off.
@@ -543,9 +602,10 @@ class NeTrainSimEnv(gym.Env):
         limit_ahead = [
             float(v) / _MAXSPEED_MAX for v in state["speed_limit_min_ahead_mps"]
         ]
-        prev_action = np.zeros(N_ACTIONS)
-        if self._prev_action is not None:
-            prev_action[self._prev_action] = 1.0
+        prev_action = [
+            self._prev_action if self._prev_action is not None else 0.0,
+            float(self._prev_action is not None),
+        ]
         obs = np.concatenate(
             [
                 [

@@ -29,17 +29,19 @@ from tianshou.env import SubprocVectorEnv
 from tianshou.policy import PPOPolicy
 from tianshou.trainer import OnpolicyTrainer
 from tianshou.utils.net.common import Net
-from tianshou.utils.net.discrete import Actor, Critic
+from tianshou.utils.net.continuous import ActorProb, Critic
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from rl.train_env import (
-    NeTrainSimEnv,
     ARRIVAL_BONUS,
     DEADLINE_STEPS,
+    LATE_PENALTY_BASE,
+    LATE_PENALTY_TAU,
+    ONTIME_REWARD,
     W_ENERGY,
-    W_PACE,
     W_OVERSPEED,
     W_SMOOTH,
+    NeTrainSimEnv,
 )
 
 # CPU is faster: network is tiny and inference runs one step at a time,
@@ -83,8 +85,8 @@ STEP_PER_EPOCH = 3_000  # env-steps/epoch. With CONTROL_INTERVAL=15 an episode i
 
 # PPO / network architecture — single source of truth, also imported by evaluate.py
 # so the eval-time policy can never drift from the trained one.
-OBS_SHAPE = NeTrainSimEnv.observation_space.shape  # (23,), see train_env.py
-N_ACTIONS = NeTrainSimEnv.action_space.n  # coast + 6 target speeds
+OBS_SHAPE = NeTrainSimEnv.observation_space.shape  # (18,), see train_env.py
+ACTION_SHAPE = NeTrainSimEnv.action_space.shape  # one continuous target fraction
 EPS_CLIP = 0.2  # clip ratio — prevents large destructive updates
 VF_COEF = 0.5  # value-loss weight
 GAE_LAMBDA = 0.95  # GAE smoothing for advantage estimates
@@ -120,8 +122,8 @@ def build_policy(device: str = DEVICE):
     never diverge. Returns (policy, actor, critic, optim)."""
     net_actor = Net(state_shape=OBS_SHAPE, hidden_sizes=HIDDEN_SIZES, device=device)
     net_critic = Net(state_shape=OBS_SHAPE, hidden_sizes=HIDDEN_SIZES, device=device)
-    actor = Actor(
-        net_actor, action_shape=N_ACTIONS, softmax_output=True, device=device
+    actor = ActorProb(
+        net_actor, action_shape=ACTION_SHAPE, unbounded=True, device=device
     ).to(device)
     critic = Critic(net_critic, device=device).to(device)
     optim = torch.optim.Adam(
@@ -131,7 +133,12 @@ def build_policy(device: str = DEVICE):
         actor=actor,
         critic=critic,
         optim=optim,
-        dist_fn=torch.distributions.Categorical,
+        dist_fn=lambda loc, scale: torch.distributions.Independent(
+            torch.distributions.Normal(loc, scale), 1
+        ),
+        action_space=NeTrainSimEnv.action_space,
+        action_scaling=True,
+        action_bound_method="tanh",
         discount_factor=DISCOUNT,
         eps_clip=EPS_CLIP,
         advantage_normalization=ADV_NORM,
@@ -191,7 +198,9 @@ def run_training(
         f"  Algorithm    : PPO  (eps_clip=0.2, {_ent_desc}, discount={DISCOUNT}, repeat={REPEAT_PER_COLLECT}×)"
     )
     print(
-        f"  Reward       : -{W_ENERGY:g}·energy  -{W_PACE:g}·pace  -{W_OVERSPEED:g}·overspeed  -{W_SMOOTH:g}·|Δaction|  +{ARRIVAL_BONUS:.0f} arrival (deadline {DEADLINE_STEPS} steps)"
+        f"  Reward       : +{ONTIME_REWARD:g}/s on time, then -{LATE_PENALTY_BASE:g}·(exp(late/{LATE_PENALTY_TAU:g})-1)/s  "
+        f"-{W_ENERGY:g}·energy  -{W_OVERSPEED:g}·overspeed  -{W_SMOOTH:g}·|Δaction|  "
+        f"+{ARRIVAL_BONUS:.0f} arrival (deadline {DEADLINE_STEPS} s)"
     )
     print("━" * 65 + "\n")
 
@@ -225,7 +234,7 @@ def run_training(
         # the start of the end-of-epoch test), so checkpoints saved here
         # genuinely contain `epoch` epochs of training. (train_fn fires at epoch
         # START — saving there labeled checkpoints one epoch ahead.)
-        print(f"  [test]", flush=True)
+        print("  [test]", flush=True)
         if save_every and epoch % save_every == 0:
             os.makedirs(checkpoint_dir, exist_ok=True)
             path = os.path.join(checkpoint_dir, f"policy_epoch{epoch:03d}.pth")

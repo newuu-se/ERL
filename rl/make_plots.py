@@ -48,7 +48,7 @@ from matplotlib.ticker import FuncFormatter
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _REPO)
-from rl.train_env import DEADLINE_STEPS, N_ACTIONS, action_label
+from rl.train_env import DEADLINE_STEPS, action_label
 
 RESULTS = os.path.join(_REPO, "results")
 OUTDIR = os.path.join(RESULTS, "plots")
@@ -414,12 +414,13 @@ def fig_actions(trip, profile):
     fig, ax = new_chart(
         f"Action chosen along the {TRIP_NAMES[trip]} ({label})",
         "distance from the start (km)",
-        "action",
+        "target speed fraction",
     )
     ax.step(p["km"], p["action"], where="post", color=BLUE, lw=0.8)
-    ax.set_yticks(range(N_ACTIONS))
-    ax.set_yticklabels([action_label(a) for a in range(N_ACTIONS)])
-    ax.set_ylim(-0.5, N_ACTIONS - 0.5)
+    ticks = np.linspace(0.0, 1.0, 6)
+    ax.set_yticks(ticks)
+    ax.set_yticklabels(["0% (coast)"] + [f"{v:.0%}" for v in ticks[1:]])
+    ax.set_ylim(0.0, 1.0)
     ax.set_xlim(0, p["km"][-1])
     return save(fig, f"actions_{trip}")
 
@@ -428,7 +429,8 @@ def fig_action_share(trip, profile):
     if profile is None:
         return None
     p, _s, label = profile
-    seconds = np.bincount(p["action"].astype(int), minlength=N_ACTIONS)
+    bins = np.linspace(0.0, 1.0, 11)
+    seconds = np.histogram(p["action"], bins=bins)[0]
     share = 100.0 * seconds / seconds.sum()
     fig, ax = new_chart(
         f"Share of trip time per action, {TRIP_NAMES[trip]} ({label})",
@@ -437,7 +439,7 @@ def fig_action_share(trip, profile):
     )
     ax.grid(axis="y", visible=False)
     ax.grid(axis="x", visible=True)
-    labels = [action_label(a) for a in range(N_ACTIONS)]
+    labels = [f"{i * 10}–{(i + 1) * 10}%" for i in range(len(seconds))]
     ax.barh(labels, share, color=BLUE, height=0.6)
     for y, v in enumerate(share):
         ax.text(v + 0.5, y, f"{v:.0f} %", va="center", fontsize=8.5, color=INK)

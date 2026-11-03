@@ -24,8 +24,8 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from rl.train_env import NeTrainSimEnv, TRAINS_FILE_RETURN
 from rl.train import run_training
+from rl.train_env import TRAINS_FILE_RETURN, NeTrainSimEnv
 
 CHECKPOINT_DIR_RETURN = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "checkpoints", "return"

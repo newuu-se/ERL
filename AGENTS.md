@@ -323,10 +323,20 @@ from tianshou.utils.net.common import Net
 from tianshou.utils.net.discrete import Actor, Critic  # use Actor, not DiscreteActor
 
 # separate actor/critic nets, HIDDEN_SIZES=[256,128,64], OBS_SHAPE=(9,), 9 actions
-policy = PPOPolicy(actor, critic, optim, dist_fn=torch.distributions.Categorical,
-                   discount_factor=0.9999, eps_clip=0.2, ent_coef=0.004,
-                   gae_lambda=0.95, vf_coef=0.5, max_grad_norm=0.5,
-                   advantage_normalization=True, reward_normalization=True)
+policy = PPOPolicy(
+    actor,
+    critic,
+    optim,
+    dist_fn=torch.distributions.Categorical,
+    discount_factor=0.9999,
+    eps_clip=0.2,
+    ent_coef=0.004,
+    gae_lambda=0.95,
+    vf_coef=0.5,
+    max_grad_norm=0.5,
+    advantage_normalization=True,
+    reward_normalization=True,
+)
 ```
 **Hard-won hyperparameter rationale (don't regress these):**
 - `discount=0.9999`: episodes are ~6k sim-steps of energy SUM; at γ≤0.999 the

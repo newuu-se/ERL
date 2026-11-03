@@ -47,20 +47,21 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from rl.train import DISCOUNT
 from rl.train_env import (
-    NeTrainSimEnv,
+    ARRIVAL_BONUS,
+    CONTROL_INTERVAL,
+    DEADLINE_STEPS,
+    N_ACTIONS,
+    TARGET_FRACTIONS,
+    TIMEOUT_PENALTY,
+    TOTAL_ROUTE_LENGTH_M,
     TRAINS_FILE,
     TRAINS_FILE_RETURN,
-    TOTAL_ROUTE_LENGTH_M,
-    DEADLINE_STEPS,
-    CONTROL_INTERVAL,
     W_ENERGY,
     W_OVERSPEED,
     W_PACE,
-    ARRIVAL_BONUS,
-    TIMEOUT_PENALTY,
-    N_ACTIONS,
-    TARGET_FRACTIONS,
+    NeTrainSimEnv,
     action_label,
+    baseline_action_value,
 )
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -89,7 +90,7 @@ def log_constant_action(action: int, trains_file: str) -> dict:
     while not (terminated or truncated):
         # Call the 1-second core directly to get per-second resolution (step()
         # would repeat the action CONTROL_INTERVAL times before returning).
-        _, terminated, truncated, e_t = env._sim_step(action)
+        _, terminated, truncated, e_t = env._sim_step(baseline_action_value(action))
         st = env._last_state
         pos = float(st["position_m"])
         target = (env._step_count / DEADLINE_STEPS) * TOTAL_ROUTE_LENGTH_M

@@ -5,7 +5,7 @@ Writes two files (the return trip writes the same names under results/return/):
 
   results/action_profile[_stochastic].csv   one row per simulated second:
       time, position, x/y, speed, speed limit, the speed the driver followed,
-      action (coast / target), the notch the simulator chose, grade, and the
+      continuous target fraction, the notch the simulator chose, grade, and the
       cumulative energy consumed (used by the RL), regenerated and net (reported only)
   results/eval_summary[_stochastic].json    trip totals: time, energy, arrival,
       deadline, reward, and how many seconds each action was used
@@ -40,12 +40,11 @@ from rl.train import build_policy as build_ppo_policy
 from rl.train_env import (
     DEADLINE_STEPS,
     LINKS_FILE,
-    N_ACTIONS,
     NODES_FILE,
     TRAINS_FILE,
     TRAINS_FILE_RETURN,
     NeTrainSimEnv,
-    action_label,
+    continuous_action_label,
 )
 
 _BASE = os.path.dirname(os.path.abspath(__file__))
@@ -131,18 +130,15 @@ def load_policy(checkpoint_path: str) -> PPOPolicy:
     return policy
 
 
-def choose_action(policy: PPOPolicy, obs: np.ndarray, stochastic: bool) -> int:
-    """Argmax of the action probabilities, or a sample from them (--stochastic).
-
-    For a high-entropy policy the argmax can be unrepresentative (it parks on the
-    single most likely action); sampling reflects how the policy was trained."""
+def choose_action(policy: PPOPolicy, obs: np.ndarray, stochastic: bool) -> float:
+    """Choose a bounded continuous target fraction."""
     obs_t = torch.tensor(obs, dtype=torch.float32, device=DEVICE).unsqueeze(0)
     with torch.no_grad():
-        probs, _ = policy.actor(obs_t)  # the actor outputs probabilities (softmax)
-        probs = probs.squeeze(0)
-    if stochastic:
-        return int(torch.distributions.Categorical(probs=probs).sample())
-    return int(probs.argmax())
+        (loc, scale), _ = policy.actor(obs_t)
+        dist = torch.distributions.Normal(loc, scale)
+        raw_action = dist.sample() if stochastic else loc
+        bounded_action = (torch.tanh(raw_action) + 1.0) / 2.0
+    return float(bounded_action.squeeze().cpu())
 
 
 def run_episode(
@@ -167,13 +163,15 @@ def run_episode(
         )
     while not (terminated or truncated):
         action = choose_action(policy, obs, stochastic)
-        obs, _, terminated, truncated, _ = env.step(action)
+        obs, _, terminated, truncated, _ = env.step(
+            np.array([action], dtype=np.float32)
+        )
         decisions += 1
         if verbose and decisions % 100 == 0:
             s = env._last_state
             print(
                 f"{decisions:>8}  {env._step_count:>8}  {float(s['position_m']):>9.0f}  "
-                f"{float(s['speed_mps']):>10.2f}  {action_label(action):>6}  "
+                f"{float(s['speed_mps']):>10.2f}  {continuous_action_label(action):>6}  "
                 f"{env._cum_energy_kwh:>13.1f}"
             )
 
@@ -200,7 +198,7 @@ def run_episode(
                 "speed_limit_mps": round(float(s["speed_limit_mps"]), 4),
                 "applied_cap_mps": round(float(s["applied_cap_mps"]), 4),
                 "action": s["action"],
-                "target": action_label(s["action"]),
+                "target": continuous_action_label(s["action"]),
                 "notch": int(s["notch"]),
                 "acceleration_mps2": round(float(s["acceleration_mps2"]), 4),
                 "grade_perc": float(s["grade_perc"]),
@@ -215,9 +213,12 @@ def run_episode(
         )
 
     trip_time = int(rows[-1]["time_s"])
-    seconds_per_action = [0] * N_ACTIONS
-    for r in rows:
-        seconds_per_action[r["action"]] += 1
+    seconds_per_action = np.histogram(
+        [s["action"] for s in trace], bins=np.linspace(0.0, 1.0, 11)
+    )[0]
+    action_labels = [
+        f"{i * 10}–{(i + 1) * 10}%" for i in range(len(seconds_per_action))
+    ]
     summary = {
         "trip": "return" if reverse else "forward",
         "actions": "sampled" if stochastic else "argmax",
@@ -234,7 +235,7 @@ def run_episode(
         "energy_net_kwh": round(float(last["energy_net_kwh_cum"]), 3),
         "episode_reward": round(reward, 2),
         "seconds_per_action": {
-            action_label(a): n for a, n in enumerate(seconds_per_action)
+            label: int(count) for label, count in zip(action_labels, seconds_per_action)
         },
     }
     return rows, summary
