@@ -1,0 +1,5 @@
+# Written next to the three folders when they run: never commit.
+comparison/
+netrainsim-output/
+*.log
+.DS_Store
