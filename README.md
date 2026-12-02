@@ -1,419 +1,285 @@
-# ERL — Efficient railway reinforcement learning
+# ERL: continuous action space
 
-> **This copy: continuous action space** (`china-grant-folder/continuous-action/ERL-continuous-action`,
-> branch `continuous-action-space`, made 2026-11-28 from the 87-action discrete copy).
-> The action is **one number a in [0, 1]: the target speed as a fraction of the current
-> speed limit; a < 0.1 coasts** (`rl/train_env.py`: `COAST_BELOW`, `effective_target`), so
-> the action set is coast plus 10–100 % of the limit, a superset of the 87-action table.
-> Why: the simulator service-brakes toward any target below the current speed, so
-> 0 < a < 0.1 would brake toward a crawl, which the discrete copies never did. The policy
-> is PPO with a Gaussian (`rl/train.py`: `build_algorithm`), its raw output clipped to
-> [-1, 1] and mapped to a = (raw + 1) / 2, so raw < -0.8 coasts. Test trips use the mean.
->
-> **What the target means** (`RL_TARGET_SEMANTICS`, `rl/train_env.py` `TARGET_SEMANTICS`):
-> `target` drives to a × limit and service-brakes down to it whenever the train is faster
-> (the first run, 2026-11-28); **`floor`** (the setting since the reward rethink of
-> 2026-11-28) drives up to a × limit but coasts instead of braking whenever the train is
-> faster by more than 0.01 m/s. Both still brake for lower limits ahead and stations.
-> Cheapest on-time constant target: forward 804.6 kWh (target) vs 768.3 kWh (floor),
-> return 316.4 vs 133.2 kWh; sampling noise costs 50–70 kWh per trip under `target`
-> and 1–15 kWh (constant targets below 100 %; 8–17 kWh for the reference profiles) under
-> `floor`. Baselines and evaluations follow the setting, so compare
-> only results measured under the same one. Since the same rethink the pace penalty is
-> off (`RL_W_PACE=0`: at 20 it made the reward prefer profiles 17–19 kWh above the
-> cheapest on-time one) and the 2× deadline timeout ends the episode as terminated, not
-> truncated. `rl/reward_theory.py` checks the reward against the cheapest on-time
-> constants and the reference profiles in `rl/reference_profiles.json`, for mean-action
-> and sampled trips.
->
-> **Advantage** (`RL_ADVANTAGE`, `rl/train.py` `ADVANTAGE`): **`batch`** (in `.env` since
-> 2026-11-29) scores each decision by its return-to-go minus the mean return-to-go of
-> the update's other 7 trips at the same decision number (0 past the shortest trip);
-> the critic still trains (same targets and loss, and it still shares the actor's
-> gradient clip) but is no longer in the advantage. `gae` is Tianshou's PPO (GAE
-> λ 0.95 from the critic), used by every earlier run. Under `gae` the first floor run's
-> return mean drifted up from 0.75 to 0.83. Measured on 64 sampled trips per checkpoint,
-> the critic-based advantage pointed the wrong way at 3 of 4 checkpoints (return epoch
-> 30, forward 60, and forward 260, where every trip was late and it pointed toward
-> slower); `batch` pointed the right way at all 4.
-> Scripts and results: `../diagnostics/`.
->
-> **Starting point** (`SIGMA_INIT_A`, `MU_INIT_A`; `RL_SIGMA_INIT_A`,
-> `RL_MU_INIT_A_FORWARD`, `RL_MU_INIT_A_RETURN`): sampling std **0.02 in a** (raw 0.04),
-> the largest measured value at which all 8 sampled forward trips at the cheapest on-time
-> constant target (73 %, `target` semantics) arrived by the deadline; Tianshou's default
-> (raw 1, i.e. 0.5 in a) made every sampled trip late whatever the mean. The mean starts
-> at the same value in every state (mean-head weights × 0.01, Andrychowicz et al. 2021):
-> **0.85 forward, 0.75 return** (the first run: 0.95 on both), above the cheapest on-time
-> constants under `floor` (0.72, 0.47), with about 900 s (forward) and 1,180 s (return)
-> of slack. The discrete copies start
-> from a uniform policy instead; with small noise the policy is a local search, so it
-> starts on the on-time side and the energy gradient pulls it down. Sigma is printed
-> every epoch (`sigma_a=`).
->
-> Optional training trace: set `RL_TRACE_DIR` and every training and test episode writes
-> one CSV, one row per 15 s decision with each reward term (off by default).
->
-> `.venv` is a symlink to `../../discrete-actions/ERL-7-actions/.venv`, so rebuilding or
-> deleting that copy's environment breaks this one; `uv sync` from this copy's `uv.lock`
-> creates its own.
->
-> Everything else (reward, observation, 15 s action repeat, deadlines) is as in the
-> discrete copies. Parts of this README below still describe the older notch 0–8 version.
+Reinforcement learning for energy-efficient driving of an electric train. Every 15 seconds
+a PPO agent (Tianshou) sets **one number: the target speed as a share of the current speed
+limit**, or coasts. The goal is the least energy while still arriving by the deadline on
+the 74.9 km Tashkent–Khodjikent route. The train is simulated second by second in
+**NeTrainSim**, a C++ train simulator that Python drives over a JSON pipe.
 
-Reinforcement learning for energy-optimal train driving. A **Tianshou PPO** agent sets the
-locomotive throttle (notch 0–8) along a real 75.1 km Uzbek rail route to minimise total
-trip energy while arriving inside the scheduled time window.
-
-The agent drives a modified build of **NeTrainSim**, a C++/Qt6 train simulator, one
-simulated second at a time over a JSON pipe. The physics is real: GOST resistance, true
-grades and speed limits, no regenerative braking.
+- **Discrete versions:** the 7-, 19- and 87-action versions, which choose from a fixed
+  table of targets, are on branch `discrete-action-space`.
+- **Not `continuous-action-space`:** that branch is a separate continuous version.
 
 ---
 
-## How the pieces fit
+## How it works
 
 ```
-  rl/train.py            rl/train_env.py               NeTrainSim (C++)
- ┌──────────────┐       ┌──────────────────┐        ┌───────────────────┐
- │ PPO: choose  │──────>│ Gymnasium env:   │─stdin─>│ one train,        │
- │ notch 0–8    │       │ JSON bridge +    │  JSON  │ one second of     │
- │ from 9 obs   │<──────│ reward           │<stdout─│ physics per call  │
- └──────────────┘       └──────────────────┘  JSON  └───────────────────┘
+  rl/train.py               rl/train_env.py                 NeTrainSim (C++)
+ ┌─────────────────┐      ┌────────────────────┐         ┌────────────────────┐
+ │ PPO: one number │─────>│ Gymnasium env:     │─stdin──>│ one train,         │
+ │ a in [0, 1],    │      │ JSON bridge, floor │  JSON   │ one second of      │
+ │ every 15 s      │<─────│ rule, reward       │<─stdout─│ physics per call   │
+ └─────────────────┘      └────────────────────┘  JSON   └────────────────────┘
 ```
 
-The simulator is a **separate process**. Python launches it, sends `{"notch": 6}`, and reads
-back a state line prefixed `NTS_JSON `. Training runs 8 such subprocesses in parallel.
+- **Action.** `a` in [0, 1] is the target as a fraction of the current limit.
+  - Below 0.1 the train coasts (`COAST_BELOW` in `rl/train_env.py`). So the choice is
+    coast, or any target from 10 to 100 % of the limit.
+  - The policy is a Gaussian. Its raw output is clipped to [−1, 1] and mapped to
+    a = (raw + 1) / 2.
+  - Test trips and `evaluate.py` use the policy's mean; `--stochastic` samples instead.
+- **Starting point.**
+  - **Sampling std:** starts at 0.02 in `a` (`RL_SIGMA_INIT_A`). With Tianshou's default
+    (0.5 in `a`), every sampled trip was late whatever the mean.
+  - **Mean:** starts at the same value in every state: 0.85 forward and 0.75 on the
+    return (`RL_MU_INIT_A_FORWARD`, `RL_MU_INIT_A_RETURN`). That is on the on-time side
+    of the cheapest on-time constants (0.72 and 0.47), and training pulls it down from
+    there.
+- **Decisions.** The env repeats each action for 15 one-second simulator steps, so a trip
+  takes about 500 decisions. Training runs 8 simulators in parallel.
+- **Floor rule** (`RL_TARGET_SEMANTICS=floor`). The target is a *minimum* speed. Below it
+  the train drives up to it. When the train is faster than the target by more than
+  0.01 m/s, it coasts instead of braking, so it rolls on downhill. The simulator still
+  brakes for lower limits ahead and for stations. The target follows the limit, re-read
+  every second.
+  - The other setting, `target`, also service-brakes down to the target. It is the code
+    default and was used by the first continuous run.
+- **Observation.** 19 numbers about the train and the route, plus the previous action:
+  - speed, position, grade, curvature, energy used in the last second, and the speed
+    limit;
+  - time used and distance behind the pace line, then acceleration and notch;
+  - the grade ahead (3 values), the lowest limit ahead (3 values) and the distance to the
+    next stop;
+  - the previous target, and a flag set when the previous action was coast.
+- **Reward.** Counted per simulated second and summed over each decision. The values are
+  from `.envexample`:
 
-This repository is **only the RL layer**. The simulator and the route data live in their
-own repositories and are *referenced*, not vendored:
+  ```
+  r = − 3.0 × energy consumed this second (kWh)    regenerated energy is not credited
+      − 1.0 × speed over the limit (m/s)            safety net; the simulator caps speed
+      − 5000 once when the train becomes late, then − 5 per late second
+      − 0   × distance behind the pace line         pace penalty, off (RL_W_PACE=0)
+    + 200 on arrival, and + 2000 more if by the deadline
+    − 1500 if the trip times out at 2 × the deadline (this ends the episode)
+    − 0.15 per 10 points of target change between decisions    smoothness; coast counts as 0 %
+  ```
 
-| Component                                          | Where                                                                         |
-|----------------------------------------------------|-------------------------------------------------------------------------------|
-| Gymnasium environment + reward                     | `rl/train_env.py` — this repo                                                 |
-| PPO training, evaluation, baselines, plots         | `rl/` — this repo                                                             |
-| C++ simulator (forked, with `-I` interactive mode) | [`newuu-se/NeTrainSim`](https://github.com/newuu-se/NeTrainSim)               |
-| Route data, nodes/links, train consists            | [`newuu-se/train-routes`](https://github.com/newuu-se/train-routes) (private) |
-
-`rl/train_env.py` locates them through environment variables, each falling back to a
-sibling checkout of this repo:
-`NETRAINSIM_BIN` - path to the simulator binary
-`NODE_FILE` - path to the nodes file
-`LINK_FILE` - path to the links file
-`TRAIN_FILE` - path to the trains file
-`TRAIN_RETURN_FILE` - path to the train return file
-
-If any is missing, importing `rl.train_env` fails immediately with the path it looked
-for and how to set it — the failure is never silent.
+  The on-time bonus is the same however early the train arrives, so the agent gains
+  nothing by burning energy to arrive sooner. With the pace penalty at 20, the reward
+  preferred trips 17–19 kWh above the cheapest on-time one, which is why it is now off.
+- **Deadline.** The timetable allows 7,980 s forward (2 h 13 min) and 7,860 s for the
+  return (2 h 11 min). The train must arrive 300 s before that, so the deadlines are
+  **7,680 s** and **7,560 s**.
+- **Training:**
+  - **PPO setup:** an update after every 8 whole trips, each batch reused 4 times,
+    discount 0.9999.
+  - **Entropy bonus:** starts at 0.0112 and falls linearly to 0 at epoch 140.
+  - **Stopping:** at least 140 epochs, then stop after 50 epochs without a better test
+    reward; at most 500.
+  - **Checkpoints:** each epoch ends with one mean-action test trip, and the best is saved
+    as `checkpoints/policy_best.pth` (`checkpoints/return/` for the return trip).
+- **Advantage** (`RL_ADVANTAGE=batch`, `BatchBaselinePPO` in `rl/train.py`):
+  - **What it is:** each decision's return-to-go minus the mean return-to-go of the other
+    7 trips at the same decision number. The critic is still trained, but it is not used
+    for the advantage.
+  - **Why:** we measured 64 sampled trips per checkpoint. The critic-based GAE advantage
+    (`gae`, Tianshou's default) pointed the wrong way at 3 of 4 checkpoints; `batch`
+    pointed the right way at all 4.
+- **Training trace** (optional). Set `RL_TRACE_DIR` and every training and test trip
+  writes one CSV, with one row per decision and each reward term.
 
 ---
 
-# Running the project from scratch
+## Setup
 
-Follow these in order. Steps 1–5 are setup and take about 20 minutes; step 6 is a
-decision point; step 7 is the long training run.
-
-## 0. Get the two companion repositories
-
-This repo contains only the RL code. The simulator and the route data are separate
-checkouts — clone them **beside** this repo, which is the layout the code expects by
-default:
+### 1. Get the simulator, the route data and this branch
 
 ```bash
-git clone https://github.com/newuu-se/NeTrainSim
-git clone https://github.com/newuu-se/train-routes data
+git clone -b interactive-mode-speed https://github.com/newuu-se/NeTrainSim
+git clone https://github.com/newuu-se/train-routes
+git clone -b continuous-action-floor https://github.com/newuu-se/ERL
 ```
 
+The simulator must be the `interactive-mode-speed` branch: it understands the target-speed
+and coast commands. The route files are in `train-routes/tash-khodji/netrainsim_v2/`:
 
-The data checkout must supply `nodesFile_real_data.dat`, `linksFile_real_data.dat`,
-`trainsFile_rl.dat` (forward path `1→1503`) and `train_return.dat` (reverse path
-`1503→1`). The env tolerates them being at the checkout root or under `real_data/` and
-`netrainsim_v2/`, but it cannot fix a stale file — a trains file still carrying a `1→1500`
-path belongs to the superseded route and will not work against `real_data`.
+| File | Contents |
+|---|---|
+| `nodesFile_24_stations.dat` | 1,500 nodes, 24 of them stations |
+| `linksFile_v2_clean.dat` | 50 m links: speed limit, grade, curvature |
+| `trainsFile.dat` | the train and the forward path (node 1 → 1499) |
+| `trainsFile_return.dat` | the same train, return path (node 1499 → 1) |
 
-## 1. Install prerequisites
-
-macOS:
+### 2. Build the simulator (macOS)
 
 ```bash
-brew install cmake qt python@3.12
+brew install cmake qt uv
+cmake -S NeTrainSim -B NeTrainSim/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$(brew --prefix qt)"
+cmake --build NeTrainSim/build -j
+ls NeTrainSim/build/src/NeTrainSimConsole/NeTrainSim
 ```
 
-You need **Python 3.10 or newer**. macOS ships 3.9 as `python3`, and the code uses PEP 604
-unions (`int | None`) that raise `TypeError` on import under 3.9 — so always call the
-interpreter explicitly (`python3.14`), never bare `python3`. 
+The last line checks the binary that `NETRAINSIM_BIN` must point to.
 
-Linux: install `cmake`, `qt6-base-dev`, and a Python ≥ 3.10 through your package manager.
+- **Linux:** install cmake, qt6-base-dev and uv, then run the same two cmake commands.
+- **Build in place:** the binary stores an absolute path to its library. A moved or copied
+  build stops at startup with `Library not loaded`; rebuild it instead.
 
-## 2. Build the C++ simulator
+### 3. Python environment (Python 3.14)
 
 ```bash
-cd "-../NeTrainSim"
-make mac    # macOS
-# make linux  # Linux
-cd -
+cd ERL
+uv sync          # creates .venv from uv.lock
 ```
 
-Confirm the binary exists before going on — nothing else works without it:
+Without uv, use `python3.14 -m venv .venv && .venv/bin/pip install -r requirements.txt`.
+macOS's own `python3` is too old.
+
+### 4. Settings: `.env`
 
 ```bash
-ls ../NeTrainSim/build-mac/src/NeTrainSimConsole/NeTrainSim
+cp .envexample .env
 ```
 
-> **Build in place.** The binary embeds an absolute `rpath` to
-> `libNeTrainSimCore.dylib` at build time, so moving a build tree — or cloning one — makes
-> it abort at startup with `Library not loaded`. If you relocate the checkout, delete the
-> build directory and rebuild.
+- **Paths:** set the six at the top (`NETRAINSIM_BIN`, `NETRAINSIM_OUTPUT_DIR`,
+  `NODE_FILE`, `LINK_FILE`, `TRAIN_FILE`, `TRAIN_RETURN_FILE`) to the files above.
+- **Comparison only:** `DRIVER_*` and `REAL_SPEED_LINK_FILE` are used by
+  `compare_driver.py` and nothing else.
+- **Keep the `RL_*` lines.** Without them the code falls back to older defaults: the
+  `target` rule, a pace penalty of 2 and the critic-based GAE advantage. Those are not the
+  settings of the runs reported here.
 
-## 3. Create the Python environment
+### 5. Check it
 
 ```bash
-python3.14 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
-```
-or use uv (recommended):
-```bash
-uv venv -p 3.14
-source .venv/bin/activate
-uv sync
+python -c "from rl.train_env import NeTrainSimEnv; from gymnasium.utils.env_checker import check_env; check_env(NeTrainSimEnv()); print('OK')"
 ```
 
-`requirements.txt`, `pyproject.toml` and `uv.lock` at the repo root are the dependency files.
+It must print `OK`. If it fails, the problem is the simulator build or a path in `.env`.
 
-## 4. Verify the environment
+---
 
-```bash
-python -c "
-import sys; sys.path.insert(0,'.')
-from rl.train_env import NeTrainSimEnv
-from gymnasium.utils.env_checker import check_env
-check_env(NeTrainSimEnv()); print('OK')
-"
-```
+## Running
 
-This launches the simulator, runs a few steps, and checks the Gymnasium contract. It must
-print `OK`. If it fails here, the problem is the build or the data paths — not the RL code.
-
-## 5. Measure the constant-notch baseline
+Run these with `.venv` active:
 
 ```bash
-python rl/run_baselines.py                  # → results/baselines_forward.json
-python rl/run_baselines.py --return-trip    # → results/baselines_return.json
-```
-
-This drives the train at each fixed notch 1–8 and records trip time and energy.
-It is the frontier the learned policy has to beat, and every later figure references it.
-
-## 6. ⏸️ Set the deadline from those numbers — do not skip
-
-Open `rl/train_env.py` and set two constants from the baseline output:
-
-- **`DEADLINE_STEPS`** — currently `9_200`, and **provisional**. It was derived from
-  physics alone (the speed limits forbid arriving before ~7,100 s), not from a
-  measurement. It **must** sit above the fastest constant notch's trip time. If it does
-  not, every episode is late by construction, the pace penalty is permanently active, and
-  the agent gets no learnable schedule signal — training will appear to run and teach
-  nothing.
-  *(Measured on `real_data`: fastest constant notch is 8,015 s forward / 8,064 s return,
-  so `9_200` clears the check — see the frontier table in `AGENTS.md`. It is loose, not
-  tuned; lowering it toward the ~7,100 s floor is a real choice, and the harder deadline
-  you set the closer the task comes to the physical limit.)*
-- **`_ENERGY_MAX`** — set to a little above the largest `maxE/step` the baseline reports.
-  Too low and every heavy-power moment saturates to the same observation value.
-  *(Measured: 1.431 forward n8, 1.386 return n8 — so the current `1.5` stands.)*
-
-## 7. Train
-
-```bash
+python rl/run_baselines.py                    # constant targets 10-100 %, forward → results/forward/baselines.json
+python rl/run_baselines.py --return-trip      #                            return → results/return/baselines.json
+python rl/run_baselines.py 71 72 73           # any targets, in % of the limit
 mkdir -p logs
 python rl/train.py 2>&1 | tee logs/train_run_$(date +%Y%m%d_%H%M%S).log
-```
-
-Takes hours. Run it inside `tmux` (or `nohup`) so it survives closing the terminal.
-
-**Keep the `| tee`.** `logs/train_run_*.log` is the only source for the training-progress
-figure; without it that figure cannot be drawn.
-
-Return trip, if wanted:
-
-```bash
 python rl/train_return.py 2>&1 | tee logs/train_return_$(date +%Y%m%d_%H%M%S).log
+python rl/evaluate.py                         # mean-action trip → results/forward/action_profile.csv + eval_summary.json
+python rl/evaluate.py --stochastic --seed 0   # one sampled trip → *_stochastic.csv / .json
+python rl/evaluate.py --return-trip           # the same for the return (and --return-trip --stochastic --seed 0)
+python rl/make_plots.py                       # charts → results/<trip>/plots/*.png + .pdf
+python rl/compare_driver.py                   # against NeTrainSim's own driver (--return-trip too)
+python rl/speed_plan.py                       # the forward trip as a plan per 50 m → results/forward/speed_plan_50m.csv
+python rl/speed_plan.py --return-trip         # → results/return/speed_plan_50m.csv
+python rl/speed_plan.py --xlsx                # both trips → results/speed_plan_50m.xlsx (needs: pip install openpyxl)
 ```
 
-## 8. Evaluate and plot
+- **Keep the `| tee`:** `make_plots.py` reads the training curves from `logs/`.
+- **Old checkpoints:** a training run refuses a `checkpoints/` folder that still holds
+  `.pth` files, so move old ones away first.
+- **Run settings:** each run writes its settings to `run_config.json` next to its
+  checkpoints.
+- **Not committed:** `results/`, `checkpoints/` and `logs/`.
+- **Changed route, train or timetable:** re-run the baselines first. At least one constant
+  target must arrive by the deadline; otherwise every trip is late and the agent learns
+  nothing useful.
 
-```bash
-python rl/evaluate.py --stochastic                  # → results/notch_profile_stochastic.csv
-python rl/evaluate.py --stochastic --return-trip    # → results/return/…
-python rl/make_plots.py                             # → results/plots/*.png + *.pdf
-python rl/speed_plan.py                             # → results/forward/speed_plan_50m.csv
-python rl/speed_plan.py --return-trip               # → results/return/speed_plan_50m.csv
-python rl/speed_plan.py --xlsx                      # both trips → results/speed_plan_50m.xlsx (needs openpyxl)
-```
+### Speed plan for a driver
 
-**Use `--stochastic`.** The deterministic argmax policy is degenerate across seeds; the
-sampled policy is the deployable artifact (see *Known limitations*).
+`rl/speed_plan.py` turns the evaluated mean-action trip (`action_profile.csv`) into one row
+per 50 m of track. The mean trip is the plan to follow; `--stochastic` uses the sampled
+trip instead. `--bin` changes the 50 m.
 
-`make_plots.py` skips any figure whose inputs are missing and prints the command that
-produces them, so running it early is safe and tells you what is left to do.
+- **CSV columns:** `from_m`, `to_m`, `clock_in`, `time_in_s`, `limit_kmh`, `target_pct`,
+  `target_kmh`, `mode` (drive or coast), `speed_in_kmh`, `speed_out_kmh`, `stop`,
+  `energy_kwh`, `grade_perc`, `curvature_perc`.
+- **Excel workbook** (`--xlsx`): sheets Forward and Return, with these columns:
+  - Time and Distance;
+  - Speed limit, the model's chosen speed, Energy spent, Train speed and Drive / coast;
+  - Grade (%) and Curvature (%).
 
----
+  A Total row sums the energy.
+- **Energy:** energy consumed, without regeneration, so the totals equal the evaluation's
+  `energy_consumed_kwh`.
+- **Grade and curvature:** come from the links file and are length-weighted over each
+  50 m. Grade is in the direction of travel (+ uphill); curvature is 100 ÷ radius in m.
 
 ## Scripts
 
-| File                  | Purpose                                                                          |
-|-----------------------|----------------------------------------------------------------------------------|
-| `rl/train_env.py`     | Gymnasium env: subprocess bridge, 9-feature observation, reward                  |
-| `rl/train.py`         | PPO training. `build_policy()` is shared with evaluation so the two cannot drift |
-| `rl/train_return.py`  | Same trainer, reverse trip                                                       |
-| `rl/evaluate.py`      | Load a checkpoint, run one episode, export position/speed/notch/energy           |
-| `rl/run_baselines.py` | Measure the constant-notch energy/time frontier → JSON                           |
-| `rl/make_plots.py`    | The four figures below. Reads every number from a file — no pasted constants     |
-| `rl/speed_plan.py`    | An evaluated trip as a speed plan per 50 m (target, drive/coast, speed in/out, clock, grade, curvature) for a driver |
-| `rl/reward_theory.py` | Checks the reward's best trip is the cheapest on-time one, mean-action and sampled (not in the default flow) |
+| File | Purpose |
+|---|---|
+| `rl/train_env.py` | Gymnasium env: simulator bridge, continuous action, floor rule, observation, reward |
+| `rl/train.py` | PPO training for the forward trip: Gaussian policy, starting point, batch advantage |
+| `rl/train_return.py` | The same for the return trip |
+| `rl/evaluate.py` | Runs one trip with a checkpoint (mean action, or `--stochastic`) and writes the per-second profile and a summary |
+| `rl/run_baselines.py` | Constant-target trips: the energy/time frontier to beat |
+| `rl/make_plots.py` | Training curves and trip charts, one chart per image |
+| `rl/compare_driver.py` | Speed and energy against NeTrainSim's driver and, forward only, the recorded real speed |
+| `rl/speed_plan.py` | An evaluated trip as a speed plan per 50 m for a driver (CSV, or Excel with `--xlsx`) |
+| `rl/reward_theory.py` | Checks the reward before training (see below) |
+| `rl/reference_profiles.json` | The cheapest on-time speed profiles found by a local search over about 3,000 simulator trips; `reward_theory.py` scores them alongside constant targets |
 
-Nothing under `results/`, `checkpoints/` or `logs/` is committed — all three are produced
-by the commands above.
+`rl/reward_theory.py` drives the following through the env, as mean-action trips and as
+sampled trips (10 paired seeds):
+- constant targets on a 1 % grid;
+- the reference profiles;
+- optionally a checkpoint.
 
-### Figures
+It then checks that the reward's best trip is on time and within 1–2 kWh of the cheapest
+on-time trip. It writes `results/<trip>/reward_theory.json`; `--quick` gives a 40 s smoke
+test.
 
-Each answers one question, in the order you would ask them:
-
-| Figure                         | Question it answers                                                                 |
-|--------------------------------|-------------------------------------------------------------------------------------|
-| `fig_training_progress_<trip>` | **Did training work?** Reward, trip energy, trip time and arrival rate over the run |
-| `fig_energy_time_tradeoff`     | **Is the policy good?** The constant-notch frontier with the policy on it           |
-| `fig_speed_profile_<trip>`     | **What does it do?** Speed vs limit, chosen notch, and the terrain driving it       |
-| `fig_energy_usage_<trip>`      | **Where does the energy go?** Cumulative energy and kWh/km against grade            |
-
-If panel (b) of the training figure does not fall and panel (d) does not rise toward
-100 %, the run failed — read that before anything else.
+`AGENTS.md` is a longer technical reference written for coding agents. Parts of it still
+describe older versions; where it disagrees with the code or this README, the code is
+right.
 
 ---
 
 ## The route and the train
 
-Active dataset: **`real_data/`** in the route-data checkout (`train-routes` repo)
+- **Route:** Tashkent–Khodjikent, 74.89 km, 1,498 links of 50 m, 24 stations including
+  both ends.
+- **Speed limits:** 40, 60, 70 or 80 km/h.
+- **Grade:** −2.70 % to +4.09 % in the forward direction.
+  - The forward trip climbs a net 346.5 m, so the return runs mostly downhill and needs
+    far less energy.
+- **Curvature:** 0 to 0.54 %. This is 100 ÷ radius in m, so the tightest curve is about
+  185 m.
+- **Train:** ER9E electric multiple unit, 295 t.
+  - 3 motor cars of 1,213 kW and 60 t each.
+  - 3 trailers: 2 of 39 t and 1 of 37 t.
 
-- **Route:** 75.064 km, 1503 nodes / 1502 links (34–66 m per segment)
-- **Speed limits:** 1.42 – 21.16 m/s (5 – 76 km/h), **960 distinct values** — a
-  near-continuous per-segment profile, not regulatory zones
-- **Grades:** −3.49 % … +8.49 %, net elevation **+181.4 m**
-- **Curvature:** 0 – 0.40
-- **Train:** ER9E electric multiple unit — 3 × 1213 kW motor cars + 3 trailers, 295 t
-- **Electrification:** catenary on every link
+## Results (floor rule, run of 29 Nov 2026)
 
-```
-train-routes/
-  nodesFile_real_data.dat     1503 nodes (x, y in metres), terminals at 1 and 1503
-  linksFile_real_data.dat     1502 links  ← training reads this
+- **Energy:** energy consumed; regenerated energy is not subtracted. On the mean trips the
+  regenerated energy was 23.6 kWh forward and 78.5 kWh on the return.
+- **Sampled trips:** use `--seed 0`.
 
-  trainsFile_rl.dat           consist + forward path (node 1 → 1503)
-  train_return.dat            consist + return path  (node 1503 → 1)
-```
+| Trip (deadline) | Mean-action trip (the plan) | Sampled trip | Cheapest on-time constant target (1 % steps) |
+|---|---|---|---|
+| Forward (7,680 s) | 7,656 s · **702.7 kWh** | 7,650 s · 713.1 kWh | 72 %: 7,660 s · 768.3 kWh |
+| Return (7,560 s) | 7,556 s · **131.2 kWh** | 7,490 s · 133.0 kWh | 47 %: 7,546 s · 133.2 kWh |
 
-> The two trains files are often kept under a `netrainsim_v2/` folder for historical
-> reasons; the env looks in both places. Their paths were updated to `1→1503`, so they
-> belong to the **active** dataset despite the folder name.
-
-There is no data-generation step — the `.dat` files are the inputs, used as-is.
-
-### Timing floor
-
-The speed limits alone forbid completing the route faster than **~7,100 s**
-(`Σ length/limit`; a kinematic pass with EMU acceleration and braking limits agrees at
-~7,050 s). Any deadline below that is unreachable. This is why step 6 exists.
-
----
-
-## Reward, in one block
-
-Per simulated second, summed over each 15-second decision:
-
-```
-r = −3.0 · energy_kwh                        # the objective
-  − 2.0 · behind_schedule_fraction           # zero when on or ahead of pace
-  − 1.0 · overspeed_mps                      # safety net; the sim also caps speed
-  + 200   on arrival
-  − 1500  on timeout
-  − 0.15 · |Δnotch|                          # once per decision, smoothness
-```
-
-Three design choices carry most of the weight, each learned the hard way:
-
-- **The observation includes the clock** (`time_frac`, `behind_frac`). The pace penalty
-  depends on the step counter, so without it the reward is not Markov in the observation.
-- **`discount_factor = 0.9999`.** Episodes are thousands of steps of summed energy. At
-  0.99 the agent optimises the next ~100 seconds and learns "finish fast", which burns
-  energy.
-- **Entropy is annealed to zero.** Held constant, the policy never stopped being uniform
-  (entropy pinned at ln 9 for 100 epochs) because the entropy gradient exceeded the
-  per-decision advantage gradient.
-
-Actions repeat for **15 simulated seconds**, cutting decisions per episode roughly 15-fold
-and making credit assignment tractable.
-
-`rl/reward_theory.py` checks the reward before training rather than by trial. It drives
-constant targets (1 % grid), the reference profiles in `rl/reference_profiles.json` and
-optionally a checkpoint through the env, as mean-action trips and as PPO-sampled trips
-(10 paired seeds at `SIGMA_INIT_A`), stores each trip's reward terms so any weights can be
-rescored, and reports tests T1–T7: the reward's best mean-action and sampled trips are on
-time and within 1 / 2 kWh of the cheapest on-time trip, the noise cost does not depend on
-the mean, there is no trap between the optimum and a mean of 1.10, both views rank the
-constants alike, and at the starting mean the reward points toward the optimum; plus the
-reward's picks for `W_PACE` from 0 to 20. Output: `results/<trip>/reward_theory.json`
-(`--quick` for a 40 s smoke test). (The notch-era version computed a closed-form `w_P*`
-threshold for constant notches: 0.44 forward, 0.57 return.)
-
----
-
-## Reference results — previous dataset, not this one
-
-⚠️ These numbers come from the **superseded** `netrainsim_v2` route (74.89 km, four speed
-zones, +346.6 m climb). The active `real_data` route is slower and differently graded, so
-these do **not** transfer. They are kept only as an indication of what the method achieved
-before; the real target is whatever step 5 measures.
-
-| policy                       | trip time (s)   | energy (kWh)     |
-|------------------------------|-----------------|------------------|
-| constant N8                  | 5,602           | 862.4            |
-| constant N3 *(eco, on-time)* | 6,442           | 788.6            |
-| constant N2                  | 8,492 *(late)*  | 758.4            |
-| **RL (w_P = 2, 5 seeds)**    | **6,203 ± 440** | **819.7 ± 26.7** |
-
-On that route the pace weight `w_P` controlled **schedule reliability, not the energy–time
-price**: energy was statistically flat across `w_P ∈ {0,1,2,4,8}` (all p > 0.66) while
-on-schedule arrivals rose from 60 % to 100 %. The campaign scripts that produced those
-statistics have been removed (see git history for `rl/run_campaign.py`,
-`rl/run_experiment.py`, `rl/aggregate_campaign.py`).
+- **Forward:** 65.6 kWh (8.5 %) less than the cheapest on-time constant target, arriving
+  24 s before the deadline. The best discrete test trip used 757.2 kWh (7 actions).
+- **Return:** 2.0 kWh less, arriving 4 s before the deadline. The train coasts for 6,493
+  of the 7,556 s, so a constant target already does well here.
+- **Sampled vs mean:** the sampled trips cost only 1.8–10.4 kWh more than the mean trips,
+  so the policy is nearly certain.
 
 ## Known limitations
 
-- On the previous route the policy **matched but did not beat** the constant-notch
-  frontier. Terrain-aware modulation that goes genuinely below it is the open problem.
-- The **deterministic (argmax) policy is unreliable** — high-variance and often degenerate
-  across seeds. Only the sampled policy is deployable.
-- **Curvature units are unverified.** The GOST curve term assumes degrees of arc
-  (R = 1746.4/D); the maximum in the data implies a very gentle minimum radius, which is
-  worth confirming with the data provider.
-- **The `real_data` speed column may be a measured profile rather than legal limits.** It
-  has 960 distinct values on 1502 links. NeTrainSim treats it as a hard cap, so if these
-  are speeds a real driver actually reached, the agent can only ever go *slower* — which
-  closes off run-ahead-then-coast strategies and narrows what it can learn. Worth
-  confirming with whoever supplied the file.
-
----
-
-## Gotchas
-
-1. **Use `python3.14`, not `python3`.** macOS's default 3.9 cannot import this code.
-2. **`-e` takes a value.** `-e true` exports the trajectory CSV; a bare `-e` silently
-   defaults to false and writes nothing.
-3. **Speeds in `.dat` files are m/s**, not km/h (confirmed in `netlink.cpp`).
-4. **At standstill the locomotive applies full adhesion regardless of notch** — original
-   NeTrainSim behaviour, so the train cannot be parked mid-route.
-5. **`DEADLINE_STEPS` must exceed the fastest constant notch.** Otherwise every episode is
-   late and the schedule term teaches nothing.
-
-`AGENTS.md` holds the deeper architecture reference.
+- **One training run per trip.** No repeat with other seeds yet.
+- **The return gain is small** (2 kWh), because the return is mostly downhill coasting.
+- **Compare only like with like.** Baselines and results under the `target` rule are not
+  comparable with the `floor` rule used here: the same constant target costs far more
+  under `target` (forward 804.6 vs 768.3 kWh, return 316.4 vs 133.2 kWh for the cheapest
+  on-time constants).
