@@ -14,6 +14,6 @@ dependencies = [
     "python-dotenv>=1.2.4",
     "ruff>=0.17.2",
     "tensorboard>=2.14",
-    "tianshou==0.5.1",
+    "tianshou==2.0.1",
     "torch>=2.0",
 ]

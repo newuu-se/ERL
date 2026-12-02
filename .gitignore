@@ -38,7 +38,7 @@ netrainsim-output/
 # Local environment
 # ---------------------------------------------------------------------------
 venv/
-.venv/
+.venv
 env/
 __pycache__/
 *.py[cod]

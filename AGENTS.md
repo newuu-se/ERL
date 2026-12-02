@@ -2,6 +2,77 @@
 
 This file provides guidance to coding agents working in this repository.
 
+## This copy: continuous action space (read first)
+
+- Action: `Box(0, 1, shape=(1,))`, one number a = target speed as a fraction of the
+  current limit; **a < 0.1 means coast** (`COAST_BELOW`, the discrete copies' lowest
+  target; sent as `{"coast": true}`), so the action set is coast plus 10–100 %. The
+  simulator service-brakes toward any target below the current speed
+  (simulator.cpp, cap = max(target, v - decel·dt)), so 0 < a < 0.1 would brake toward
+  a crawl. `step()` applies `effective_target` once at the top; `action_command`,
+  `action_label` and `target_change` apply it too (idempotent). Helpers in
+  `rl/train_env.py`: `action_value`, `effective_target`, `action_command`,
+  `action_label`, `action_for_percent` (0 or 10–100), `target_change`.
+- Policy: `ProbabilisticActorPolicy` + `ContinuousActorProbabilistic(unbounded=True)`
+  + `ContinuousCritic` (V(s)), Gaussian `Independent(Normal)`, `action_scaling=True`,
+  `action_bound_method="clip"`: raw output clipped to [-1, 1], a = (raw + 1) / 2, so
+  coast is raw < -0.8.
+- Target semantics (`RL_TARGET_SEMANTICS`, `TARGET_SEMANTICS`, `NeTrainSimEnv._command`):
+  `target` = the simulator's own (brake down to a × limit when faster); `floor` (in
+  `.env` since 2026-11-28) = coast instead of the target when, in the last reported
+  state, speed > a × limit + 0.01 m/s (`FLOOR_BAND_MPS`), or when the last second
+  braked (regen > 0, no energy consumed) under a target. The smoothness penalty and
+  the observation use the agent's own a; the simulator's `coasting` flag (and the
+  `coasting` column of `rl/evaluate.py`) shows the command actually sent.
+- Advantage (`RL_ADVANTAGE`, `ADVANTAGE`): `batch` (in `.env` since 2026-11-29) =
+  `BatchBaselinePPO`, Tianshou's PPO with `_add_returns_and_advantages` replaced by
+  `batch_baseline_advantage`: return-to-go (γ 0.9999, no bootstrap) minus the
+  leave-one-out mean of the update's other trips at the same decision number, 0 past
+  the update's shortest trip. It refuses truncated or unfinished episodes and any
+  episode whose first decision is not at the route start (obs[1] > 1e-3). Critic
+  targets/loss unchanged (GAE λ 0.95 targets); one Adam and the joint 0.5 gradient
+  clip still couple critic and actor, as before. `gae` (code
+  default) = plain PPO. Why: `../diagnostics/` (critic bias at no-effect decisions,
+  signal-to-noise per update 0.06 vs 0.6-1.0).
+- Each training run writes `run_config.json` (trip, target semantics, advantage, weights, start)
+  next to its checkpoints, and refuses to start in a folder that still holds `.pth`
+  files; `rl/evaluate.py` and `rl/reward_theory.py --checkpoint` warn when a
+  checkpoint (no `run_config.json` = "target") runs under other semantics;
+  `rl/make_plots.py` skips baselines measured under other semantics.
+- Episode end: arrival or the `MAX_STEPS` timeout, both `terminated=True`
+  (`truncated` is always False); `env.arrived` tells them apart. `RL_W_PACE=0` in
+  `.env` (code default 2.0).
+- Start (`rl/train.py` `SIGMA_INIT_A`, `MU_INIT_A[trip]`; env `RL_SIGMA_INIT_A`,
+  `RL_MU_INIT_A_FORWARD` = 0.85, `RL_MU_INIT_A_RETURN` = 0.75; the old
+  `RL_MU_INIT_A` raises): sigma_a = 0.02 (raw std 0.04, `sigma_param` = ln 0.04), the largest
+  measured value on {0.01, 0.02, 0.025, 0.03, 0.04, 0.05} at which all 8 sampled
+  forward trips at the cheapest on-time constant target (73 %) arrived by the deadline
+  (a boundary value, so `train_fn` prints `sigma_a` every epoch). Tianshou's default
+  (raw 1, sigma_a 0.5) made every sampled trip late whatever the mean. The mean is
+  the same in every state (mean-head weights × 0.01, Andrychowicz et al. 2021 /
+  Tianshou's mujoco_ppo example; bias 2·mu - 1); the first run used 0.95 on both
+  trips (the top target of the 87-action table). The discrete copies start from a uniform policy; with small
+  noise this policy is a local search, so it starts on the on-time side.
+- `ENT_COEF = 0.004 · ln 7 / ln 2`, kept only so the schedule matches the discrete
+  copies; not derived. For this Gaussian the entropy is 1.419 + `sigma_param`,
+  independent of the mean, so the bonus only pushes `sigma_param` (constant gradient,
+  no saturation). Annealing it to 0 by epoch 140 does not anneal the sampling noise:
+  sigma stays near `SIGMA_INIT_A` (Adam moves one parameter by about LR per step).
+  The test trip always takes the mean.
+- Smoothness penalty: `W_SMOOTH · |Δa| / 0.1` on the effective target, coast = 0.
+- Observation unchanged (19 floats); the last two are the previous effective a and a
+  coast flag ([0, 1] for any a < 0.1).
+- Optional training trace: `RL_TRACE_DIR` set → every train/test episode of
+  `rl/train.py` writes `<RL_TRACE_DIR>/<trip>/<train|test>_<stamp>_pid<pid>_ep<n>_<outcome>_<kWh>kWh.csv`,
+  one row per 15 s decision (a_policy, effective target, the simulator's coasting
+  flag, each reward term incl. r_smooth; rows sum to the episode reward). Off by
+  default; evaluate/baselines/reward_theory never write one.
+- `_envf` raises on a non-numeric `RL_*` value instead of silently using the default.
+- `.venv` is a symlink to `../../discrete-actions/ERL-7-actions/.venv`, so rebuilding
+  or deleting that copy's environment breaks this one; `uv sync` from this copy's
+  `uv.lock` creates its own.
+- The sections below were written for the older notch 0–8 version and are partly stale.
+
 ## Project Overview
 
 RL-based train energy optimization: a Tianshou PPO agent controls locomotive throttle
@@ -33,7 +104,10 @@ rl/
   evaluate.py                    Loads checkpoint, runs greedy/stochastic episode → CSV
   run_baselines.py               Constant-notch frontier → results/baselines_<trip>.json
   make_plots.py                  The 4 figures → results/plots/ (PNG + PDF)
-  reward_theory.py               Closed-form reward-coefficient analysis (not in default flow)
+  speed_plan.py                  Evaluated trip → speed plan per 50 m → results/<trip>/speed_plan_50m.csv
+                                 (--xlsx: both trips → results/speed_plan_50m.xlsx; needs openpyxl, not in requirements)
+  reward_theory.py               Reward agreement tests T1-T7, mean-action + sampled (not in default flow)
+  reference_profiles.json        Cheapest on-time floor profiles found 2026-11-28 (reward_theory candidates)
 requirements.txt                 The dependency file (repo root). Python >= 3.10.
 pyproject.toml                    Optional PEP 621 metadata (repo root)
 uv.lock                           Optional lockfile for uv (repo root)
@@ -64,7 +138,7 @@ train-routes/       (the route-data repo)
     nodesFile_real_data.dat       nodes (terminals 1 and 1503)
     linksFile_real_data.dat       ← what training uses
   netrainsim_v2/                  Mixed: the two trains files are ACTIVE, the rest is dead
-    trainsFile_rl.dat             ACTIVE — ER9E EMU (3 locos 1213 kW + 3 cars = 373 t),
+    trainsFile_rl.dat             ACTIVE — ER9E EMU (3 locos 1213 kW + 3 cars = 295 t),
                                   path repathed to 1→1503 for real_data
     train_return.dat              ACTIVE — same consist, reversed path (1503→1)
     nodesFile_v2_fixed.dat        superseded route (1500 nodes)
@@ -205,7 +279,7 @@ Automatic Trains Definition
 Loco field order: `Count, Power(kW), TransmissionEff, NoOfAxles, AirDragCoeff, FrontalArea(m²), Length(m), GrossWeight(t), Type`
 Car field order:  `Count, NoOfAxles, AirDragCoeff, FrontalArea(m²), Length(m), GrossWeight(t), TareWeight(t), Type`
 Current config: ER9E EMU — 3 locos (1213 kW, 60 t, type 1 = electric) + 3 cars
-(2×78 t + 37 t) = 373 t. `trainsFile_rl.dat` runs path 1→1503; `train_return.dat` runs
+(2×39 t + 37 t) = 295 t. `trainsFile_rl.dat` runs path 1→1503; `train_return.dat` runs
 1503→1. Locomotive default max speed 33.33 m/s; route speed limits are the binding constraint.
 
 ## Architecture
@@ -371,7 +445,7 @@ Rebuild after C++ changes: `cd "../NeTrainSim}"` and ` ./build-linux.sh` or `mak
   Input files: `real_data/{nodesFile_real_data, linksFile_real_data}.dat`
   + `netrainsim_v2/trainsFile_rl.dat` (path 1→1503), both inside the route-data checkout.
 - Train: ER9E electric multiple unit — 3 locos (1213 kW, 60 t, type 1 = electric) +
-  3 cars (2×78 t + 37 t) = 373 t; links have `hasCatenary=1`
+  3 cars (2×39 t + 37 t) = 295 t; links have `hasCatenary=1`
 - Speed limits: near-continuous, 1.42–21.16 m/s (5–76 km/h), 960 distinct values, mean
   12.31 m/s. NOT the four zones of the old data. Possibly a MEASURED speed profile rather
   than legal limits — unconfirmed, and it matters: the sim treats the column as a hard cap,

@@ -7,16 +7,12 @@ the trains file and the checkpoint directory differ:
   checkpoints → checkpoints/return/
   evaluation  → python rl/evaluate.py --return-trip   (→ results/return/)
 
-Trip facts (real_data, rl/run_baselines.py --return-trip):
-  Net elevation is DOWNHILL (−181.4 m), so the frontier sits well below the
-  forward trip's:
-    n8=8,064 s/536.4 kWh, n7=8,069/535.3, n6=8,074/520.4, n5=8,093/509.8,
-    n4=8,142/491.5, n3=8,294/459.5, n2=8,843/355.6, n1=10,822/182.4
-  With the shared DEADLINE_STEPS=9,200: n2 arrives on time, n1 does not →
-  eco target = constant n2 ≈ 356 kWh / 8,843 s.
+The return trip is downhill and has its own deadline, DEADLINE_STEPS["return"]
+in rl/train_env.py (RL_SCHEDULE_RETURN_S minus RL_ARRIVAL_MARGIN_S in .env).
+Measure its constant-target frontier with rl/run_baselines.py --return-trip.
 
 Run:
-    source venv/bin/activate
+    source .venv/bin/activate
     python rl/train_return.py 2>&1 | tee logs/train_return_<ts>.log
 """
 

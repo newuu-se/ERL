@@ -1,5 +1,66 @@
 # ERL — Efficient railway reinforcement learning
 
+> **This copy: continuous action space** (`china-grant-folder/continuous-action/ERL-continuous-action`,
+> branch `continuous-action-space`, made 2026-11-28 from the 87-action discrete copy).
+> The action is **one number a in [0, 1]: the target speed as a fraction of the current
+> speed limit; a < 0.1 coasts** (`rl/train_env.py`: `COAST_BELOW`, `effective_target`), so
+> the action set is coast plus 10–100 % of the limit, a superset of the 87-action table.
+> Why: the simulator service-brakes toward any target below the current speed, so
+> 0 < a < 0.1 would brake toward a crawl, which the discrete copies never did. The policy
+> is PPO with a Gaussian (`rl/train.py`: `build_algorithm`), its raw output clipped to
+> [-1, 1] and mapped to a = (raw + 1) / 2, so raw < -0.8 coasts. Test trips use the mean.
+>
+> **What the target means** (`RL_TARGET_SEMANTICS`, `rl/train_env.py` `TARGET_SEMANTICS`):
+> `target` drives to a × limit and service-brakes down to it whenever the train is faster
+> (the first run, 2026-11-28); **`floor`** (the setting since the reward rethink of
+> 2026-11-28) drives up to a × limit but coasts instead of braking whenever the train is
+> faster by more than 0.01 m/s. Both still brake for lower limits ahead and stations.
+> Cheapest on-time constant target: forward 804.6 kWh (target) vs 768.3 kWh (floor),
+> return 316.4 vs 133.2 kWh; sampling noise costs 50–70 kWh per trip under `target`
+> and 1–15 kWh (constant targets below 100 %; 8–17 kWh for the reference profiles) under
+> `floor`. Baselines and evaluations follow the setting, so compare
+> only results measured under the same one. Since the same rethink the pace penalty is
+> off (`RL_W_PACE=0`: at 20 it made the reward prefer profiles 17–19 kWh above the
+> cheapest on-time one) and the 2× deadline timeout ends the episode as terminated, not
+> truncated. `rl/reward_theory.py` checks the reward against the cheapest on-time
+> constants and the reference profiles in `rl/reference_profiles.json`, for mean-action
+> and sampled trips.
+>
+> **Advantage** (`RL_ADVANTAGE`, `rl/train.py` `ADVANTAGE`): **`batch`** (in `.env` since
+> 2026-11-29) scores each decision by its return-to-go minus the mean return-to-go of
+> the update's other 7 trips at the same decision number (0 past the shortest trip);
+> the critic still trains (same targets and loss, and it still shares the actor's
+> gradient clip) but is no longer in the advantage. `gae` is Tianshou's PPO (GAE
+> λ 0.95 from the critic), used by every earlier run. Under `gae` the first floor run's
+> return mean drifted up from 0.75 to 0.83. Measured on 64 sampled trips per checkpoint,
+> the critic-based advantage pointed the wrong way at 3 of 4 checkpoints (return epoch
+> 30, forward 60, and forward 260, where every trip was late and it pointed toward
+> slower); `batch` pointed the right way at all 4.
+> Scripts and results: `../diagnostics/`.
+>
+> **Starting point** (`SIGMA_INIT_A`, `MU_INIT_A`; `RL_SIGMA_INIT_A`,
+> `RL_MU_INIT_A_FORWARD`, `RL_MU_INIT_A_RETURN`): sampling std **0.02 in a** (raw 0.04),
+> the largest measured value at which all 8 sampled forward trips at the cheapest on-time
+> constant target (73 %, `target` semantics) arrived by the deadline; Tianshou's default
+> (raw 1, i.e. 0.5 in a) made every sampled trip late whatever the mean. The mean starts
+> at the same value in every state (mean-head weights × 0.01, Andrychowicz et al. 2021):
+> **0.85 forward, 0.75 return** (the first run: 0.95 on both), above the cheapest on-time
+> constants under `floor` (0.72, 0.47), with about 900 s (forward) and 1,180 s (return)
+> of slack. The discrete copies start
+> from a uniform policy instead; with small noise the policy is a local search, so it
+> starts on the on-time side and the energy gradient pulls it down. Sigma is printed
+> every epoch (`sigma_a=`).
+>
+> Optional training trace: set `RL_TRACE_DIR` and every training and test episode writes
+> one CSV, one row per 15 s decision with each reward term (off by default).
+>
+> `.venv` is a symlink to `../../discrete-actions/ERL-7-actions/.venv`, so rebuilding or
+> deleting that copy's environment breaks this one; `uv sync` from this copy's `uv.lock`
+> creates its own.
+>
+> Everything else (reward, observation, 15 s action repeat, deadlines) is as in the
+> discrete copies. Parts of this README below still describe the older notch 0–8 version.
+
 Reinforcement learning for energy-optimal train driving. A **Tianshou PPO** agent sets the
 locomotive throttle (notch 0–8) along a real 75.1 km Uzbek rail route to minimise total
 trip energy while arriving inside the scheduled time window.
@@ -186,6 +247,9 @@ python rl/train_return.py 2>&1 | tee logs/train_return_$(date +%Y%m%d_%H%M%S).lo
 python rl/evaluate.py --stochastic                  # → results/notch_profile_stochastic.csv
 python rl/evaluate.py --stochastic --return-trip    # → results/return/…
 python rl/make_plots.py                             # → results/plots/*.png + *.pdf
+python rl/speed_plan.py                             # → results/forward/speed_plan_50m.csv
+python rl/speed_plan.py --return-trip               # → results/return/speed_plan_50m.csv
+python rl/speed_plan.py --xlsx                      # both trips → results/speed_plan_50m.xlsx (needs openpyxl)
 ```
 
 **Use `--stochastic`.** The deterministic argmax policy is degenerate across seeds; the
@@ -206,7 +270,8 @@ produces them, so running it early is safe and tells you what is left to do.
 | `rl/evaluate.py`      | Load a checkpoint, run one episode, export position/speed/notch/energy           |
 | `rl/run_baselines.py` | Measure the constant-notch energy/time frontier → JSON                           |
 | `rl/make_plots.py`    | The four figures below. Reads every number from a file — no pasted constants     |
-| `rl/reward_theory.py` | Closed-form analysis of the reward coefficients (not in the default flow)        |
+| `rl/speed_plan.py`    | An evaluated trip as a speed plan per 50 m (target, drive/coast, speed in/out, clock, grade, curvature) for a driver |
+| `rl/reward_theory.py` | Checks the reward's best trip is the cheapest on-time one, mean-action and sampled (not in the default flow) |
 
 Nothing under `results/`, `checkpoints/` or `logs/` is committed — all three are produced
 by the commands above.
@@ -236,7 +301,7 @@ Active dataset: **`real_data/`** in the route-data checkout (`train-routes` repo
   near-continuous per-segment profile, not regulatory zones
 - **Grades:** −3.49 % … +8.49 %, net elevation **+181.4 m**
 - **Curvature:** 0 – 0.40
-- **Train:** ER9E electric multiple unit — 3 × 1213 kW motor cars + 3 trailers, 373 t
+- **Train:** ER9E electric multiple unit — 3 × 1213 kW motor cars + 3 trailers, 295 t
 - **Electrification:** catenary on every link
 
 ```
@@ -289,11 +354,17 @@ Three design choices carry most of the weight, each learned the hard way:
 Actions repeat for **15 simulated seconds**, cutting decisions per episode roughly 15-fold
 and making credit assignment tractable.
 
-`rl/reward_theory.py` checks the pace weight analytically rather than by trial: for a
-constant-notch policy the discounted return is linear in `w_P`, and the eco notch becomes
-reward-optimal above `w_P* = 0.44` on the forward trip and `0.57` on the return trip. The
-chosen `w_P = 2` therefore sits well inside the regime where the reward's optimum is the
-operating point we actually want.
+`rl/reward_theory.py` checks the reward before training rather than by trial. It drives
+constant targets (1 % grid), the reference profiles in `rl/reference_profiles.json` and
+optionally a checkpoint through the env, as mean-action trips and as PPO-sampled trips
+(10 paired seeds at `SIGMA_INIT_A`), stores each trip's reward terms so any weights can be
+rescored, and reports tests T1–T7: the reward's best mean-action and sampled trips are on
+time and within 1 / 2 kWh of the cheapest on-time trip, the noise cost does not depend on
+the mean, there is no trap between the optimum and a mean of 1.10, both views rank the
+constants alike, and at the starting mean the reward points toward the optimum; plus the
+reward's picks for `W_PACE` from 0 to 20. Output: `results/<trip>/reward_theory.json`
+(`--quick` for a 40 s smoke test). (The notch-era version computed a closed-form `w_P*`
+threshold for constant notches: 0.44 forward, 0.57 return.)
 
 ---
 

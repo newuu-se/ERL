@@ -2,21 +2,27 @@
 Measure the constant-target energy/time frontier on the CURRENT physics + data.
 
 A constant-target policy holds one action for the whole trip, e.g. 70 % of the
-speed limit everywhere. Coasting alone (action 0) never leaves the start, so it
-is not measured.
+speed limit everywhere (a = 0.7). Coasting alone (a = 0) never leaves the start,
+so it is not measured.
 
 Run after any physics or input-data change. The frontier is the reference every
 result is compared against, so it must be re-measured whenever the simulator or
 the route data changes.
 
-Output is written to results/baselines_<trip>.json — a machine-readable file that
+Output is written to results/<trip>/baselines.json — a machine-readable file that
 rl/make_plots.py reads directly. Nothing is copy-pasted between scripts, so the
 plots can never silently disagree with the measurement.
 
+Targets are given in % of the limit, 10 to 100 (decimals allowed, e.g. 72.5;
+below 10 % the env coasts, see COAST_BELOW). The default measures every 10 % up to
+100 %; targets below about 45 % do not reach the terminus within MAX_STEPS.
+
 Usage:
-    source venv/bin/activate
-    python rl/run_baselines.py [actions...]                 # A→B trip, default: 1-6 (50-100 %)
-    python rl/run_baselines.py --return-trip [actions...]   # B→A trip (train_return.dat)
+    source .venv/bin/activate
+    python rl/run_baselines.py [targets...]                 # A→B trip, default: 10, 20, ..., 100
+    python rl/run_baselines.py --return-trip [targets...]   # B→A trip (train_return.dat)
+    python rl/run_baselines.py 85 86 87 88 89               # a few targets near the deadline
+    python rl/run_baselines.py 72 72.5 73                   # decimals are fine
 """
 
 import argparse
@@ -30,19 +36,19 @@ from rl.train_env import (
     TRAINS_FILE,
     TRAINS_FILE_RETURN,
     LINKS_FILE,
-    N_ACTIONS,
-    TARGET_FRACTIONS,
+    TARGET_SEMANTICS,
+    action_for_percent,
     action_label,
 )
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESULTS_DIR = os.path.join(_REPO, "results")
-DEFAULT_ACTIONS = list(range(1, N_ACTIONS))
+DEFAULT_TARGETS = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]  # % of the limit
 
 
 def baselines_path(trip: str) -> str:
     """Canonical location of the measured frontier for a trip."""
-    return os.path.join(RESULTS_DIR, f"baselines_{trip}.json")
+    return os.path.join(RESULTS_DIR, trip, "baselines.json")
 
 
 def load_baselines(trip: str) -> dict:
@@ -60,7 +66,7 @@ def load_baselines(trip: str) -> dict:
         return json.load(f)
 
 
-def run_constant_action(action: int, trains_file: str = TRAINS_FILE):
+def run_constant_action(action: float, trains_file: str = TRAINS_FILE):
     env = NeTrainSimEnv(trains_file=trains_file)
     env.reset()
     terminated = truncated = False
@@ -68,13 +74,14 @@ def run_constant_action(action: int, trains_file: str = TRAINS_FILE):
     while not (terminated or truncated):
         _, _, terminated, truncated, _ = env.step(action)
         max_step_energy = max(max_step_energy, env._last_step_energy_kwh)
+    arrived = env.arrived  # terminated is also True at the timeout
     # energy = energy consumed, the quantity the RL optimises. Regenerated and net
     # energy are recorded for reporting only.
     steps, energy = env._step_count, env._cum_energy_kwh
     regenerated = float(env._last_state["energy_regenerated_kwh_cum"])
     net = float(env._last_state["energy_net_kwh_cum"])
     env.close()
-    return steps, energy, regenerated, net, max_step_energy, terminated
+    return steps, energy, regenerated, net, max_step_energy, arrived
 
 
 def main():
@@ -84,15 +91,27 @@ def main():
         action="store_true",
         help="measure the B→A return trip (train_return.dat)",
     )
-    parser.add_argument("actions", nargs="*", type=int, default=DEFAULT_ACTIONS)
+    parser.add_argument(
+        "targets",
+        nargs="*",
+        type=float,
+        default=DEFAULT_TARGETS,
+        help="target speeds in %% of the limit (e.g. 72.5); above 0 means 10 to 100",
+    )
     args = parser.parse_args()
+    if any(p == 0 for p in args.targets):
+        parser.error("0 % is coast, which never leaves the start: give targets above 0")
+    try:
+        actions = [action_for_percent(p) for p in args.targets]
+    except ValueError as e:
+        parser.error(str(e))
 
     trip = "return" if args.return_trip else "forward"
     trains_file = TRAINS_FILE_RETURN if args.return_trip else TRAINS_FILE
 
     print(
         f"trip: {'B→A return' if args.return_trip else 'A→B forward'}  "
-        f"({os.path.basename(trains_file)})"
+        f"({os.path.basename(trains_file)}), target semantics: {TARGET_SEMANTICS}"
     )
     # consumed is what the RL uses; regenerated and net (*) are reported only
     print(
@@ -101,14 +120,14 @@ def main():
     )
 
     records = []
-    for a in sorted(args.actions):
+    for a in sorted(actions):
         steps, energy, regenerated, net, max_e, arrived = run_constant_action(
             a, trains_file
         )
         records.append(
             {
-                "action": a,
-                "target_frac": TARGET_FRACTIONS[a],
+                "action": a,  # the constant action: target as a fraction of the limit
+                "target_frac": a,
                 "steps": steps,
                 "energy_kwh": round(energy, 2),  # consumed
                 # reported only, not used by the RL or the plots
@@ -123,11 +142,14 @@ def main():
             f"{net:>7.2f}  {max_e:>9.3f}  {str(arrived):>7}"
         )
 
-    os.makedirs(RESULTS_DIR, exist_ok=True)
+    os.makedirs(os.path.join(RESULTS_DIR, trip), exist_ok=True)
     payload = {
         "trip": trip,
         "trains_file": os.path.basename(trains_file),
         "links_file": os.path.basename(LINKS_FILE),
+        # what the target means (rl/train_env.py TARGET_SEMANTICS): compare a trained
+        # policy only with baselines measured under the same semantics
+        "target_semantics": TARGET_SEMANTICS,
         "physics": (
             "newuu-se/NeTrainSim main + speed control: Grebenyuk (1987) rolling/air "
             "resistance + grade + curve resistance 700/R N/kN (curvature in % = 100/R); "

@@ -9,13 +9,97 @@ LINK_FILE="/path/to/links.bat"
 TRAIN_FILE="/path/to/trains.bat"
 TRAIN_RETURN_FILE="/path/to/train_return.bat"
 
+# Real-life speed of the train along the route (its speed column), for plots only:
+# compare_driver.py and the results viewer draw it. Never used by the simulator or training.
+REAL_SPEED_LINK_FILE="/path/to/real-speed/linksFile.dat"
+
+# NeTrainSim's own driver (rl/compare_driver.py only) runs the FORWARD trip on these
+# route files, the oct-2026 recording; its return trip uses the RL route above. The RL
+# training and evaluation never use them.
+DRIVER_NODE_FILE="/path/to/driver/nodesFile.dat"
+DRIVER_LINK_FILE="/path/to/driver/linksFile.dat"
+DRIVER_TRAIN_FILE="/path/to/driver/trainsFile.dat"
+
+# Not read by any script: simulator stderr logs go to <repo>/logs
+# (rl/train_env.py _LOGS_DIR).
 LOGS_DIR="/path/to/logs"
 
 # RL reward configuration
 RL_W_ENERGY=3.0
-RL_W_PACE=2.0
+# Pace penalty off (reward rethink 2026-11-28). It never fired in the first run
+# (every trip was ahead of the pace schedule), but it charges the cheapest on-time
+# profiles, which run slow in the middle and fast on the 40 km/h end: at 20 the
+# reward's best forward profile used 17.6 kWh more than the cheapest on-time one
+# (floor semantics; 19.1 kWh under "target"). At 0 the reward's best trip was the
+# cheapest on-time trip in every tested set. The late penalty keeps the deadline.
+# The first run used 20.0 (the code default is 2.0).
+RL_W_PACE=0
 RL_W_OVERSPEED=1.0
 RL_W_SMOOTH=0.15
 RL_W_ARRIVAL_BONUS=200.0
 RL_W_TIMEOUT_PENALTY=1500.0
+RL_ON_TIME_BONUS=2000.0
+RL_LATE_PENALTY=5000.0
+RL_W_LATE=5.0
 RL_ABLATE_TIME=0
+
+# What the target a means (rl/train_env.py TARGET_SEMANTICS):
+#   target — drive to a × limit and brake down to it when faster (the first run)
+#   floor  — drive up to a × limit, but coast instead of braking when faster
+# floor: the cheapest on-time constant uses 768.3 kWh forward (target: 804.6) and
+# 133.2 kWh on the return (target: 316.4), and sampling noise costs 1-15 kWh per
+# trip for constant targets below 1.00 and 8-17 kWh for the reference profiles
+# (sigma_a 0.02, 10 seeds, rl/reward_theory.py) instead of 50-70. Baselines and
+# evaluations follow this setting, so compare
+# only results measured under the same one.
+RL_TARGET_SEMANTICS=floor
+
+# The advantage the policy learns from (rl/train.py ADVANTAGE):
+#   gae   — Tianshou's PPO, GAE (lambda 0.95) from the critic (every run up to 2026-11-29)
+#   batch — each decision's return-to-go minus the mean of the update's other 7 trips at
+#           the same decision number; the critic still trains but is not in the advantage
+# Measured 2026-11-29 (continuous-action/diagnostics): gae pointed the wrong way at return
+# epoch 30 and forward epochs 60 and 260 (signal-to-noise 0.06 per update while on time);
+# batch pointed the right way at all four checkpoints (0.6-1.0).
+RL_ADVANTAGE=batch
+
+# Schedule: timetable running time per trip (s). The train must arrive at least
+# RL_ARRIVAL_MARGIN_S before it, so the deadline is the schedule minus the margin.
+RL_SCHEDULE_FORWARD_S=7980
+RL_SCHEDULE_RETURN_S=7860
+RL_ARRIVAL_MARGIN_S=300
+
+# Training length (rl/train.py, Tianshou's max_epochs + stop_fn): train up to
+# RL_MAX_EPOCH epochs, stop early once the test reward (a mean-action trip) has not
+# risen above its best (by more than RL_MIN_DELTA) for RL_PATIENCE epochs, never
+# before RL_MIN_EPOCH. The entropy bonus fades to zero at RL_ENT_ANNEAL_END.
+# Forward and return trips both use these.
+RL_MAX_EPOCH=500
+RL_ENT_ANNEAL_END=140
+RL_MIN_EPOCH=140
+RL_PATIENCE=50
+RL_MIN_DELTA=0
+
+# Starting point of the Gaussian policy (rl/train.py SIGMA_INIT_A, MU_INIT_A), in
+# a = fraction of the limit: sampling std 0.02 (the largest measured value at which
+# sampled trips at the cheapest on-time constant target stayed on time) and one
+# starting mean per trip. Then learned.
+# Means (floor semantics, measured 2026-11-28, mean-action trips): forward 0.85 =
+# 838.4 kWh, 6,782 s, 898 s before the deadline (cheapest on-time constant 0.72);
+# return 0.75 = 269.3 kWh, 6,378 s, 1,182 s before it (cheapest on-time 0.47). The mean has
+# about half as far to go as from 0.95. Under floor the sampled reward rises
+# steadily as the mean comes down from 1.10 to those optima, so any start above
+# them is on the right slope.
+RL_SIGMA_INIT_A=0.02
+RL_MU_INIT_A_FORWARD=0.85
+RL_MU_INIT_A_RETURN=0.75
+
+# Optional training trace (rl/train_env.py TRACE_ROOT): when set, every training and
+# test episode of rl/train.py writes <RL_TRACE_DIR>/<trip>/<train|test>_*.csv, one
+# row per 15-s decision with each reward term. Unset: nothing is written.
+# RL_TRACE_DIR="/path/to/rl-trace"
+
+# Optional (rl/make_plots.py, rl/compare_driver.py): more folders, os.pathsep-
+# separated, whose ERL-* copies join the comparison (read only). Default: the
+# folder that holds this repo.
+# ERL_COPIES_DIRS="/path/to/discrete-actions"
