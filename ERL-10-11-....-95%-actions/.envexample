@@ -24,7 +24,7 @@ LOGS_DIR="/path/to/logs"
 
 # RL reward configuration
 RL_W_ENERGY=3.0
-RL_W_PACE=2.0
+RL_W_PACE=0
 RL_W_OVERSPEED=1.0
 RL_W_SMOOTH=0.15
 RL_W_ARRIVAL_BONUS=200.0
@@ -50,3 +50,13 @@ RL_ENT_ANNEAL_END=140
 RL_MIN_EPOCH=140
 RL_PATIENCE=50
 RL_MIN_DELTA=0
+
+# discrete-actions-floor (2026-11-29): the continuous copy's setup, so the action space is
+# the only difference from it (see continuous-action/ERL-continuous-action/.env):
+# What the target means (rl/train_env.py TARGET_SEMANTICS):
+#   target — drive to the target and brake down to it when faster (discrete-actions/)
+#   floor  — drive up to the target, but coast instead of braking when faster
+RL_TARGET_SEMANTICS=floor
+# The advantage the policy learns from (rl/train.py ADVANTAGE): batch = each decision's
+# return-to-go minus the mean of the update's other 7 trips at the same decision number
+RL_ADVANTAGE=batch

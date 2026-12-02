@@ -2,6 +2,19 @@
 
 This file provides guidance to coding agents working in this repository.
 
+## discrete-actions-floor copy (2026-11-29)
+
+Ported from the continuous copy (its `rl/train_env.py` and `rl/train.py` are the
+reference): `TARGET_SEMANTICS` / `FLOOR_BAND_MPS` and `NeTrainSimEnv._command`
+(floor rule), `env.arrived` with the timeout as `terminated` (`truncated` always False;
+evaluate, run_baselines and reward_theory read `env.arrived`), `ADVANTAGE` /
+`batch_baseline_advantage` / `BatchBaselinePPO`, `run_config.json` plus the refusal of a
+checkpoint folder that holds `.pth` files, and `target_semantics` in the evaluate and
+baselines outputs (evaluate also writes a `coasting` column). `.env`: RL_W_PACE=0,
+RL_TARGET_SEMANTICS=floor, RL_ADVANTAGE=batch, NETRAINSIM_OUTPUT_DIR and LOGS_DIR under
+discrete-actions-floor/. The 19- and 87-action copies link `.venv` to this folder's
+ERL-7-actions/.venv.
+
 ## Project Overview
 
 RL-based train energy optimization: a Tianshou PPO agent controls locomotive throttle
@@ -297,7 +310,7 @@ r = -W_ENERGY * energy_kwh                          # energy this step       (W_
   - W_PACE * behind_frac                            # lagging deadline pace  (W_PACE=2.0; 0 when on pace)
   - W_OVERSPEED * max(0, speed - link_limit)        # safety net; sim caps speed  (1.0)
   + ARRIVAL_BONUS   on terminated                   # +200
-  - TIMEOUT_PENALTY on truncated                    # -1500
+  - TIMEOUT_PENALTY on the timeout (terminated)    # -1500
 plus, once per decision: -W_SMOOTH * |Δnotch|       # smoothness         (0.15)
 ```
 The per-step pace penalty (not a terminal late fee) is what stops the
@@ -309,7 +322,7 @@ modulating with grade/speed zone.
 **Episode boundaries:**
 - `terminated=True`: simulator reports the train reached its destination, or
   `position_m >= TOTAL_ROUTE_LENGTH_M` (75,064.00 m — real_data)
-- `truncated=True`: `_step_count >= MAX_STEPS` (18,000) without arriving
+- timeout: `_step_count >= MAX_STEPS` without arriving ends the episode with `terminated=True` (`env.arrived` False; `truncated` is always False)
 
 ### Tianshou PPO (`rl/train.py`) — tianshou 0.5.1 API
 

@@ -36,6 +36,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # trained one (same architecture and hyperparameters).
 from rl.train import DEVICE, build_algorithm
 from rl.train_env import (
+    TARGET_SEMANTICS,
     DEADLINE_STEPS,
     LINKS_FILE,
     N_ACTIONS,
@@ -65,6 +66,7 @@ CSV_FIELDS = [
     "action",
     "target",  # "coast" or e.g. "70%"
     "notch",  # chosen by the simulator, not by the agent
+    "coasting",  # 1 = the simulator coasted that second (coast chosen, or the floor rule)
     "acceleration_mps2",
     "grade_perc",  # in the direction of travel
     "next_stop_m",  # distance to the next station (or the end), as the agent sees it
@@ -218,6 +220,8 @@ def run_episode(
                 "action": s["action"],
                 "target": action_label(s["action"]),
                 "notch": int(s["notch"]),
+                # 1 = the simulator coasted that second (coast chosen, or the floor rule)
+                "coasting": int(bool(s["coasting"]) or s["action"] == 0),  # action 0 = coast
                 "acceleration_mps2": round(float(s["acceleration_mps2"]), 4),
                 "grade_perc": float(s["grade_perc"]),
                 "next_stop_m": round(float(s["next_stop_m"]), 1),
@@ -242,11 +246,12 @@ def run_episode(
         "policy": f"{N_ACTIONS}-actions",  # the run's name in charts
         "n_actions": N_ACTIONS,
         "actions": "sampled" if stochastic else "argmax",
-        "arrived": bool(terminated),
+        "target_semantics": TARGET_SEMANTICS,  # the rule this trip ran under
+        "arrived": bool(env.arrived),  # terminated also ends a timeout
         "trip_time_s": trip_time,
         "schedule_s": SCHEDULE_S[trip],
         "deadline_s": deadline,  # the schedule minus ARRIVAL_MARGIN_S
-        "on_time": bool(terminated and trip_time <= deadline),
+        "on_time": bool(env.arrived and trip_time <= deadline),
         "late_s": max(0, trip_time - deadline),
         "distance_m": round(float(last["position_m"]), 1),
         "decisions": decisions,
@@ -255,6 +260,7 @@ def run_episode(
         "energy_regenerated_kwh": round(float(last["energy_regenerated_kwh_cum"]), 3),
         "energy_net_kwh": round(float(last["energy_net_kwh_cum"]), 3),
         "episode_reward": round(reward, 2),
+        "seconds_coasting": sum(r["coasting"] for r in rows),
         "seconds_per_action": {
             action_label(a): n for a, n in enumerate(seconds_per_action)
         },

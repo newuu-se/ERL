@@ -116,9 +116,36 @@ COAST_AS_FRACTION = 0.4
 
 
 def action_command(action: int) -> dict:
-    """The simulator command for an action index."""
+    """The simulator command for an action index (the target rule; see
+    NeTrainSimEnv._command for the floor rule)."""
     frac = TARGET_FRACTIONS[action]
     return {"coast": True} if frac is None else {"target_frac": frac}
+
+
+# What a target makes the simulator do (RL_TARGET_SEMANTICS in .env), as in the
+# continuous copy (continuous-action/ERL-continuous-action/rl/train_env.py):
+#   "target" — hold target × limit: drive up to it, and SERVICE-BRAKE down to it
+#              whenever the train is faster (simulator.cpp). discrete-actions/ trained
+#              with this.
+#   "floor"  — target × limit is a floor, not a hold: drive up to it, but whenever the
+#              train is faster than it by more than FLOOR_BAND_MPS, send coast
+#              instead, so the train rolls on downhill instead of braking its energy
+#              away. Also coast for one second after the simulator braked under a
+#              target. See NeTrainSimEnv._command.
+# Either way the simulator still brakes for a lower speed limit ahead and for every
+# station. The agent's own action is what the smoothness penalty and the
+# observation use. Measured on the continuous copy (constant targets, 1 % grid):
+# cheapest on-time constant forward 0.73 = 804.6 kWh (target) vs 0.72 = 768.3 kWh
+# (floor); return 0.72 = 316.4 kWh vs 0.47 = 133.2 kWh.
+TARGET_SEMANTICS = os.environ.get("RL_TARGET_SEMANTICS") or "target"
+if TARGET_SEMANTICS not in ("target", "floor"):
+    raise ValueError(
+        f"RL_TARGET_SEMANTICS={TARGET_SEMANTICS!r} (environment or .env) must be "
+        "'target' or 'floor'"
+    )
+# Measured on the continuous copy: 0.01 m/s keeps the cheapest constants on time;
+# 0.05 made forward 0.72 late (7,684 s) and 0.10 stretched return 0.47 to 9,180 s.
+FLOOR_BAND_MPS = 0.01
 
 
 def action_label(action: int) -> str:
@@ -154,7 +181,7 @@ def target_change(a: int, b: int) -> float:
 #         -W_LATE                            (every second past the deadline)
 #         -LATE_PENALTY                      (once, the second the train becomes late)
 #   terminal(arrived):  +ARRIVAL_BONUS, plus ON_TIME_BONUS if by the deadline
-#   truncated(timeout): -TIMEOUT_PENALTY
+#   terminated(timeout): -TIMEOUT_PENALTY (a termination, not truncation; see _sim_step)
 # The deadline is the trip's own (DEADLINE_STEPS[trip], 5 min before the timetable).
 # behind_fraction = max(0, schedule(step) - position) / route_len, where schedule is
 # the pace schedule (_PACE_SCHEDULE: the full-speed trip stretched to arrive exactly
@@ -321,6 +348,15 @@ class NeTrainSimEnv(gym.Env):
         self._last_state: dict | None = None
         self._cum_energy_kwh: float = 0.0  # energy consumed so far (no regeneration)
         self._last_step_energy_kwh: float = 0.0  # consumed in the last simulator second
+        # the floor rule (TARGET_SEMANTICS): energy regenerated so far and in the last
+        # second, and whether the last command sent was coast
+        self._regen_cum_kwh: float = 0.0
+        self._last_step_regen_kwh: float = 0.0
+        self._last_cmd_coast: bool = True
+        # True once the train reached the end of the route. The episode also ends
+        # (terminated) at the MAX_STEPS timeout, so terminated alone does not mean
+        # arrival.
+        self.arrived: bool = False
         self._step_count: int = 0
         self._episode_count: int = 0
         self._episode_start: float = 0.0
@@ -356,6 +392,7 @@ class NeTrainSimEnv(gym.Env):
         self._episode_reward = 0.0
         self._cum_energy_kwh = 0.0
         self._prev_action = None
+        self.arrived = False
         self.trace = []
         self._episode_start = time.time()
         self._episode_count += 1
@@ -366,6 +403,9 @@ class NeTrainSimEnv(gym.Env):
         step_energy = float(state["energy_consumed_kwh_cum"])
         self._cum_energy_kwh = step_energy  # include bootstrap step-0 energy
         self._last_step_energy_kwh = step_energy
+        self._regen_cum_kwh = float(state["energy_regenerated_kwh_cum"])
+        self._last_step_regen_kwh = 0.0
+        self._last_cmd_coast = True  # the bootstrap second coasted
         # Bootstrap consumed one simulator timestep (coast sent to get initial
         # state). Start _step_count at 1 so it tracks actual simulator steps.
         self._step_count = 1
@@ -406,10 +446,33 @@ class NeTrainSimEnv(gym.Env):
         # Empty info dict — tianshou 0.5.1 Batch rejects new keys via index assignment.
         return obs, float(total_reward), terminated, truncated, {}
 
+    def _command(self, action: int) -> dict:
+        """The simulator command for the next second under TARGET_SEMANTICS.
+        "target": action_command(action). "floor": coast instead of the action's
+        target when, in the state the simulator last reported, the train is faster
+        than target × limit + FLOOR_BAND_MPS, or when the simulator braked in the last
+        second (energy regenerated, none consumed) while it had a target."""
+        frac = TARGET_FRACTIONS[action]
+        if TARGET_SEMANTICS == "target" or frac is None:
+            return action_command(action)
+        state = self._last_state
+        faster = (
+            float(state["speed_mps"])
+            > frac * float(state["speed_limit_mps"]) + FLOOR_BAND_MPS
+        )
+        braked = (
+            not self._last_cmd_coast
+            and self._last_step_regen_kwh > 1e-9
+            and self._last_step_energy_kwh <= 1e-9
+        )
+        return {"coast": True} if faster or braked else {"target_frac": frac}
+
     def _sim_step(self, action: int):
         """Advance the simulator one second under the given action; return
-        (reward, terminated, truncated, step_energy_kwh)."""
-        state = self._send_command_and_read_state(action_command(action))
+        (reward, terminated, truncated, step_energy_kwh). truncated is always
+        False: the timeout is a termination (see below)."""
+        command = self._command(action)
+        state = self._send_command_and_read_state(command)
         self._last_state = state
         self._step_count += 1
         if self.record_trace:
@@ -422,13 +485,25 @@ class NeTrainSimEnv(gym.Env):
         step_energy_kwh = consumed_cum - self._cum_energy_kwh
         self._cum_energy_kwh = consumed_cum
         self._last_step_energy_kwh = step_energy_kwh
+        # regenerated this second and the command: only the floor rule reads them
+        regen_cum = float(state["energy_regenerated_kwh_cum"])
+        self._last_step_regen_kwh = regen_cum - self._regen_cum_kwh
+        self._regen_cum_kwh = regen_cum
+        self._last_cmd_coast = "coast" in command
         speed_mps = float(state["speed_mps"])
         max_speed = float(state["speed_limit_mps"])
         position_m = float(state["position_m"])
 
-        # Episode boundaries.
-        terminated = bool(state["terminated"]) or position_m >= TOTAL_ROUTE_LENGTH_M
-        truncated = self._step_count >= self._max_steps and not terminated
+        # Episode boundaries: arrival, or the timeout at MAX_STEPS (twice the
+        # deadline). Both are terminations, not truncation: the timeout is a rule
+        # of the task and the clock is in the observation, so PPO must not add a
+        # value estimate for states after it.
+        self.arrived = (
+            bool(state["terminated"]) or position_m >= TOTAL_ROUTE_LENGTH_M
+        )
+        timeout = self._step_count >= self._max_steps and not self.arrived
+        terminated = self.arrived or timeout
+        truncated = False
 
         # Per-step pace penalty: penalize lagging the pace schedule (the full-speed
         # trip stretched to arrive exactly at the deadline, see _PACE_SCHEDULE).
@@ -452,9 +527,9 @@ class NeTrainSimEnv(gym.Env):
             - speed_over_penalty
             - late_penalty
         )
-        if terminated:
+        if self.arrived:
             reward += ARRIVAL_BONUS + (ON_TIME_BONUS if late_s <= 0 else 0.0)
-        elif truncated:
+        elif timeout:
             reward -= TIMEOUT_PENALTY
 
         self._episode_reward += reward
@@ -462,7 +537,7 @@ class NeTrainSimEnv(gym.Env):
         if terminated or truncated:
             elapsed = time.time() - self._episode_start
             pct = 100.0 * position_m / TOTAL_ROUTE_LENGTH_M
-            status = "✓ ARRIVED" if terminated else "✗ TIMEOUT"
+            status = "✓ ARRIVED" if self.arrived else "✗ TIMEOUT"
             # energy= is the energy consumed (what the reward uses). Regenerated and
             # net energy are reported only, at the end: make_plots.py parses
             # "energy=... kWh  reward=...", so they must not go in between.

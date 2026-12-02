@@ -1,5 +1,18 @@
 # ERL — Efficient railway reinforcement learning
 
+> **discrete-actions-floor copy (2026-11-29).** This copy runs the continuous model's
+> setup (`continuous-action/ERL-continuous-action`), so the action space is the only
+> difference from it: the **floor rule** (`RL_TARGET_SEMANTICS=floor`: the train coasts
+> instead of braking whenever it is faster than its target, `NeTrainSimEnv._command`),
+> **no pace penalty** (`RL_W_PACE=0`), the **batch-baseline advantage**
+> (`RL_ADVANTAGE=batch`, `BatchBaselinePPO` in `rl/train.py`), and the timeout counted as
+> the end of the episode (`env.arrived` tells arrival apart). Each run writes
+> `run_config.json` beside its checkpoints and refuses a folder that still holds `.pth`
+> files. Logs and simulator output stay in `discrete-actions-floor/`; the target-rule
+> originals are in `discrete-actions/`. With `RL_TARGET_SEMANTICS=target` the
+> constant-target trips reproduce the originals exactly; under `floor` they reproduce
+> the continuous model's floor-rule baselines exactly.
+
 Reinforcement learning for energy-optimal train driving. A **Tianshou PPO** agent sets the
 locomotive throttle (notch 0–8) along a real 75.1 km Uzbek rail route to minimise total
 trip energy while arriving inside the scheduled time window.

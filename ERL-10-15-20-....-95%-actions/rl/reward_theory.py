@@ -148,8 +148,8 @@ def log_constant_action(action: int, trains_file: str) -> dict:
         "late_s": max(0, steps - deadline),
         "disc_late_s": round(disc_late, 3),
         "disc_late_once": round(disc_late_once, 6),
-        "arrived": bool(terminated),
-        "on_schedule": bool(terminated and steps <= deadline),
+        "arrived": bool(env.arrived),  # terminated also ends a timeout
+        "on_schedule": bool(env.arrived and steps <= deadline),
     }
 
 

@@ -3,7 +3,9 @@ PPO training on NeTrainSimEnv using Tianshou 2.x.
 
 Improvements over REINFORCE:
   - PPO clips policy updates (stable learning, no entropy collapse)
-  - Critic (value network) reduces gradient variance vs pure REINFORCE
+  - Critic (value network) reduces gradient variance vs pure REINFORCE. Under
+    RL_ADVANTAGE=batch (.env of discrete-actions-floor) the policy's baseline is
+    instead the other trips of the same update (see ADVANTAGE); the critic still trains.
   - ent_coef keeps exploration alive throughout training (see ENT_COEF)
   - repeat_per_collect reuses each batch of episodes (more efficient)
 
@@ -17,6 +19,7 @@ Run:
     python rl/train.py 2>&1 | tee logs/train_run_$(date +%Y%m%d_%H%M%S).log
 """
 
+import json
 import os
 import random
 import sys
@@ -27,7 +30,7 @@ import torch
 from tianshou.algorithm import PPO
 from tianshou.algorithm.modelfree.reinforce import DiscreteActorPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
-from tianshou.data import Collector, VectorReplayBuffer
+from tianshou.data import Collector, VectorReplayBuffer, to_torch_as
 from tianshou.env import SubprocVectorEnv
 from tianshou.trainer import OnPolicyTrainerParams
 from tianshou.utils.net.common import Net
@@ -46,6 +49,9 @@ from rl.train_env import (
     W_PACE,
     W_OVERSPEED,
     W_SMOOTH,
+    TARGET_SEMANTICS,
+    FLOOR_BAND_MPS,
+    TIMEOUT_PENALTY,
     _envf,
 )
 
@@ -99,11 +105,28 @@ OBS_SHAPE = NeTrainSimEnv.observation_space.shape  # (24,), see train_env.py
 N_ACTIONS = NeTrainSimEnv.action_space.n  # coast + 6 target speeds
 EPS_CLIP = 0.2  # clip ratio — prevents large destructive updates
 VF_COEF = 0.5  # value-loss weight
-GAE_LAMBDA = 0.95  # GAE smoothing for advantage estimates
+GAE_LAMBDA = 0.95  # GAE smoothing: the critic's targets always; the policy's advantage
+# only under RL_ADVANTAGE=gae (see ADVANTAGE)
 MAX_GRAD_NORM = 0.5
 ADV_NORM = True  # advantage normalization
 REWARD_NORM = True  # ON — at γ=0.9999 returns are large (~-1000) sums; normalizing the
 # returns stabilizes the value fn (the prior run diverged with it off)
+
+# The advantage the policy learns from (RL_ADVANTAGE, .env), as in the continuous copy:
+#   "gae"   — Tianshou's PPO: GAE(GAE_LAMBDA) from the critic (discrete-actions/).
+#   "batch" — each decision's return-to-go (DISCOUNT, no bootstrap) minus the mean
+#             return-to-go of the update's OTHER trips at the same decision number
+#             (batch_baseline_advantage). The critic's targets (GAE_LAMBDA) and loss
+#             (VF_COEF) are unchanged, but its values no longer enter the advantage. It
+#             still shares one Adam and the joint gradient clip (MAX_GRAD_NORM) with
+#             the actor, so whenever that clip is active its gradient still scales the
+#             policy's step.
+# Measured 2026-11-29 on the continuous copy (continuous-action/diagnostics): "gae"
+# pointed the wrong way at 3 of 4 checkpoints, with one update's signal-to-noise about
+# 0.06 while on time; "batch" pointed the right way at all four, 0.6-1.0 while on time.
+ADVANTAGE = (os.environ.get("RL_ADVANTAGE") or "gae").strip().lower()
+if ADVANTAGE not in ("gae", "batch"):
+    raise ValueError(f"RL_ADVANTAGE must be 'gae' or 'batch', got {ADVANTAGE!r}")
 
 CHECKPOINT_DIR = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "checkpoints"
@@ -124,6 +147,69 @@ def set_global_seed(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+
+
+def batch_baseline_advantage(rew, end, gamma: float = DISCOUNT) -> np.ndarray:
+    """The advantage of RL_ADVANTAGE=batch (see ADVANTAGE): each decision's discounted
+    return-to-go minus the mean return-to-go of the OTHER episodes at the same decision
+    number. Leaving the episode out keeps the baseline independent of its own actions.
+
+    rew, end: one update's decisions in buffer order, each episode contiguous and
+    closed by an end flag. Decisions past the shortest episode's length get 0. There
+    some of the other trips have ended, and comparing with their 0 return-to-go (arriving
+    on time alone is worth +2,200) was measured to drown the signal (continuous copy:
+    signal-to-noise 0.07-0.12 instead of 0.6-1.0)."""
+    rew = np.asarray(rew, dtype=np.float64).reshape(-1)
+    end = np.asarray(end, dtype=bool).reshape(-1)
+    if len(rew) == 0 or len(end) != len(rew) or not end[-1]:
+        raise ValueError(
+            "batch baseline: the update's decisions must be whole episodes, the last "
+            "one closed by an end flag"
+        )
+    stops = np.flatnonzero(end) + 1
+    starts = np.concatenate([[0], stops[:-1]])
+    if len(starts) < 2:
+        raise ValueError("batch baseline: needs at least 2 episodes per update")
+    returns = []
+    for s, e in zip(starts, stops):
+        g, acc = np.empty(e - s), 0.0
+        for k in range(e - s - 1, -1, -1):
+            acc = rew[s + k] + gamma * acc
+            g[k] = acc
+        returns.append(g)
+    t_min = min(len(g) for g in returns)
+    total = np.sum([g[:t_min] for g in returns], axis=0)
+    adv = np.zeros_like(rew)
+    for s, g in zip(starts, returns):
+        adv[s : s + t_min] = g[:t_min] - (total - g[:t_min]) / (len(returns) - 1)
+    return adv
+
+
+class BatchBaselinePPO(PPO):
+    """Tianshou's PPO with the policy's advantage replaced by batch_baseline_advantage
+    (RL_ADVANTAGE=batch). The critic's values and targets, its loss, the ratio clipping
+    and the per-minibatch advantage normalization are unchanged."""
+
+    def _add_returns_and_advantages(self, batch, buffer, indices):
+        batch = super()._add_returns_and_advantages(batch, buffer, indices)
+        # A truncated or unfinished episode would need a bootstrap from the critic.
+        # This env never truncates and the trainer collects whole episodes, so either
+        # means the setup changed.
+        if np.any(batch.truncated) or np.isin(indices, buffer.unfinished_index()).any():
+            raise ValueError(
+                "batch baseline: the update holds a truncated or unfinished episode; "
+                "it needs whole episodes (collection_step_num_episodes)"
+            )
+        end = np.asarray(batch.terminated, dtype=bool)
+        # Every episode must start at the route start, or its decision numbers would not
+        # line up with the others'. obs[1] is position / route length
+        # (train_env._state_to_obs); the first decision is 0 after the reset's one
+        # second from standstill. A trip carried over from an earlier collect fails here.
+        starts = np.concatenate([[0], np.flatnonzero(end)[:-1] + 1])
+        if np.max(np.asarray(batch.obs)[starts, 1]) > 1e-3:
+            raise ValueError("batch baseline: an episode in the update does not start at the route start")
+        batch.adv = to_torch_as(batch_baseline_advantage(batch.rew, end, self.gamma), batch.v_s)
+        return batch
 
 
 def build_algorithm(device: str = DEVICE) -> PPO:
@@ -147,7 +233,8 @@ def build_algorithm(device: str = DEVICE) -> PPO:
         action_space=NeTrainSimEnv.action_space,
         observation_space=NeTrainSimEnv.observation_space,
     )
-    return PPO(
+    algorithm_class = BatchBaselinePPO if ADVANTAGE == "batch" else PPO
+    return algorithm_class(
         policy=policy,
         critic=critic,
         optim=AdamOptimizerFactory(lr=LR),  # one Adam over actor + critic, as before
@@ -189,6 +276,49 @@ def run_training(
         ent_anneal_end = ENT_ANNEAL_END
     if seed is not None:
         set_global_seed(seed)
+    trip = make_env_fn().trip  # an env object starts no simulator until reset()
+
+    # What this run trains under, next to its checkpoints (as in the continuous copy).
+    # It must describe every .pth in the folder, so a folder that still holds an
+    # earlier run's checkpoints is refused: an early-stopped run would otherwise leave
+    # the old run's later epochs (and its policy_final.pth) beside the new ones.
+    os.makedirs(checkpoint_dir, exist_ok=True)
+    old = sorted(f for f in os.listdir(checkpoint_dir) if f.endswith(".pth"))
+    if old:
+        raise RuntimeError(
+            f"{os.path.relpath(checkpoint_dir)} still holds {len(old)} checkpoints "
+            f"of an earlier run ({old[0]} ... {old[-1]}). Move the folder aside "
+            "first, e.g. mv checkpoints checkpoints-<date>-before-<change> (that "
+            "moves checkpoints/return/ too)."
+        )
+    with open(os.path.join(checkpoint_dir, "run_config.json"), "w") as f:
+        json.dump(
+            {
+                "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "trip": trip,
+                "n_actions": int(N_ACTIONS),
+                "target_semantics": TARGET_SEMANTICS,
+                "floor_band_mps": FLOOR_BAND_MPS,
+                "advantage": ADVANTAGE,
+                "gae_lambda": GAE_LAMBDA,
+                "weights": {
+                    "energy": W_ENERGY,
+                    "pace": W_PACE,
+                    "overspeed": W_OVERSPEED,
+                    "smooth": W_SMOOTH,
+                    "arrival": ARRIVAL_BONUS,
+                    "on_time": ON_TIME_BONUS,
+                    "late_penalty": LATE_PENALTY,
+                    "late_per_s": W_LATE,
+                    "timeout": TIMEOUT_PENALTY,
+                },
+                "deadline_s": DEADLINE_STEPS[trip],
+                "seed": seed,
+            },
+            f,
+            indent=1,
+        )
+        f.write("\n")
 
     print("━" * 65)
     print("  PPO Training — NeTrainSim Energy Optimization")
@@ -216,9 +346,23 @@ def run_training(
     print(
         f"  Reward       : -{W_ENERGY:g}·energy  -{W_PACE:g}·pace  -{W_OVERSPEED:g}·overspeed  -{W_SMOOTH:g}·|Δaction|  +{ARRIVAL_BONUS:.0f} arrival"
     )
+    _sem_desc = (
+        f"floor (coast whenever faster than target·limit + {FLOOR_BAND_MPS:g} m/s, "
+        "and for 1 s after a brake under a target; no braking down to the target)"
+        if TARGET_SEMANTICS == "floor"
+        else "target (brake down to target·limit when faster)"
+    )
+    print(f"  Target       : {_sem_desc}")
+    _adv_desc = (
+        f"batch (return-to-go minus the other {EPISODES_PER_COLLECT - 1} trips' mean at "
+        "the same decision; the critic trains but is not in the advantage)"
+        if ADVANTAGE == "batch"
+        else f"GAE (lambda={GAE_LAMBDA}) from the critic"
+    )
+    print(f"  Advantage    : {_adv_desc}")
     print(
         f"  On time/late : +{ON_TIME_BONUS:.0f} on time; late: -{LATE_PENALTY:.0f} once, "
-        f"then -{W_LATE:g} per second"
+        f"then -{W_LATE:g} per second; timeout (2× deadline): -{TIMEOUT_PENALTY:.0f}"
     )
     print(
         f"  Deadline     : forward {DEADLINE_STEPS['forward']:,} s, return "

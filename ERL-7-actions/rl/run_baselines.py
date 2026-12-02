@@ -32,6 +32,7 @@ from rl.train_env import (
     LINKS_FILE,
     N_ACTIONS,
     TARGET_FRACTIONS,
+    TARGET_SEMANTICS,
     action_label,
 )
 
@@ -73,8 +74,9 @@ def run_constant_action(action: int, trains_file: str = TRAINS_FILE):
     steps, energy = env._step_count, env._cum_energy_kwh
     regenerated = float(env._last_state["energy_regenerated_kwh_cum"])
     net = float(env._last_state["energy_net_kwh_cum"])
+    arrived = env.arrived  # terminated also ends a timeout
     env.close()
-    return steps, energy, regenerated, net, max_step_energy, terminated
+    return steps, energy, regenerated, net, max_step_energy, arrived
 
 
 def main():
@@ -126,6 +128,7 @@ def main():
     os.makedirs(os.path.join(RESULTS_DIR, trip), exist_ok=True)
     payload = {
         "trip": trip,
+        "target_semantics": TARGET_SEMANTICS,  # the rule these constants ran under
         "trains_file": os.path.basename(trains_file),
         "links_file": os.path.basename(LINKS_FILE),
         "physics": (
