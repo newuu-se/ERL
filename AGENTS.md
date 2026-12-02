@@ -64,7 +64,7 @@ train-routes/       (the route-data repo)
     nodesFile_real_data.dat       nodes (terminals 1 and 1503)
     linksFile_real_data.dat       ← what training uses
   netrainsim_v2/                  Mixed: the two trains files are ACTIVE, the rest is dead
-    trainsFile_rl.dat             ACTIVE — ER9E EMU (3 locos 1213 kW + 3 cars = 373 t),
+    trainsFile_rl.dat             ACTIVE — ER9E EMU (3 locos 1213 kW + 3 cars = 295 t),
                                   path repathed to 1→1503 for real_data
     train_return.dat              ACTIVE — same consist, reversed path (1503→1)
     nodesFile_v2_fixed.dat        superseded route (1500 nodes)
@@ -205,7 +205,7 @@ Automatic Trains Definition
 Loco field order: `Count, Power(kW), TransmissionEff, NoOfAxles, AirDragCoeff, FrontalArea(m²), Length(m), GrossWeight(t), Type`
 Car field order:  `Count, NoOfAxles, AirDragCoeff, FrontalArea(m²), Length(m), GrossWeight(t), TareWeight(t), Type`
 Current config: ER9E EMU — 3 locos (1213 kW, 60 t, type 1 = electric) + 3 cars
-(2×78 t + 37 t) = 373 t. `trainsFile_rl.dat` runs path 1→1503; `train_return.dat` runs
+(2×39 t + 37 t) = 295 t. `trainsFile_rl.dat` runs path 1→1503; `train_return.dat` runs
 1503→1. Locomotive default max speed 33.33 m/s; route speed limits are the binding constraint.
 
 ## Architecture
@@ -371,7 +371,7 @@ Rebuild after C++ changes: `cd "../NeTrainSim}"` and ` ./build-linux.sh` or `mak
   Input files: `real_data/{nodesFile_real_data, linksFile_real_data}.dat`
   + `netrainsim_v2/trainsFile_rl.dat` (path 1→1503), both inside the route-data checkout.
 - Train: ER9E electric multiple unit — 3 locos (1213 kW, 60 t, type 1 = electric) +
-  3 cars (2×78 t + 37 t) = 373 t; links have `hasCatenary=1`
+  3 cars (2×39 t + 37 t) = 295 t; links have `hasCatenary=1`
 - Speed limits: near-continuous, 1.42–21.16 m/s (5–76 km/h), 960 distinct values, mean
   12.31 m/s. NOT the four zones of the old data. Possibly a MEASURED speed profile rather
   than legal limits — unconfirmed, and it matters: the sim treats the column as a hard cap,

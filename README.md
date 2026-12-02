@@ -236,7 +236,7 @@ Active dataset: **`real_data/`** in the route-data checkout (`train-routes` repo
   near-continuous per-segment profile, not regulatory zones
 - **Grades:** −3.49 % … +8.49 %, net elevation **+181.4 m**
 - **Curvature:** 0 – 0.40
-- **Train:** ER9E electric multiple unit — 3 × 1213 kW motor cars + 3 trailers, 373 t
+- **Train:** ER9E electric multiple unit — 3 × 1213 kW motor cars + 3 trailers, 295 t
 - **Electrification:** catenary on every link
 
 ```

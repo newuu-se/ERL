@@ -10,7 +10,7 @@
 # Runtime (imported directly by rl/):
 python-dotenv>=1.2.4
 gymnasium==1.1.1        # rl/train_env.py — Env API, spaces, env_checker
-tianshou==0.5.1         # rl/train.py     — PPOPolicy, OnpolicyTrainer, SubprocVectorEnv
+tianshou==2.0.1         # rl/train.py     — PPO, OnPolicyTrainerParams, SubprocVectorEnv
 numpy>=1.24             # everywhere
 matplotlib>=3.7         # rl/make_plots.py
 

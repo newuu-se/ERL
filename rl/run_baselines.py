@@ -9,7 +9,7 @@ Run after any physics or input-data change. The frontier is the reference every
 result is compared against, so it must be re-measured whenever the simulator or
 the route data changes.
 
-Output is written to results/baselines_<trip>.json — a machine-readable file that
+Output is written to results/<trip>/baselines.json — a machine-readable file that
 rl/make_plots.py reads directly. Nothing is copy-pasted between scripts, so the
 plots can never silently disagree with the measurement.
 
@@ -42,7 +42,7 @@ DEFAULT_ACTIONS = list(range(1, N_ACTIONS))
 
 def baselines_path(trip: str) -> str:
     """Canonical location of the measured frontier for a trip."""
-    return os.path.join(RESULTS_DIR, f"baselines_{trip}.json")
+    return os.path.join(RESULTS_DIR, trip, "baselines.json")
 
 
 def load_baselines(trip: str) -> dict:
@@ -123,7 +123,7 @@ def main():
             f"{net:>7.2f}  {max_e:>9.3f}  {str(arrived):>7}"
         )
 
-    os.makedirs(RESULTS_DIR, exist_ok=True)
+    os.makedirs(os.path.join(RESULTS_DIR, trip), exist_ok=True)
     payload = {
         "trip": trip,
         "trains_file": os.path.basename(trains_file),

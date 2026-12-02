@@ -2,28 +2,36 @@
 Plots for the train-energy RL study. Every image holds ONE chart.
 
 Training (the training log: logs/train_run_*.log, logs/train_return_*.log):
-  training_reward_<trip>      test reward per epoch
-  training_energy_<trip>      energy consumed per trip (test trips), per epoch
-  training_time_<trip>        trip time per epoch, against the deadline
-  training_arrivals_<trip>    share of test trips that reached the end
+  training_reward             test reward per epoch
+  training_energy             energy consumed per trip (test trips), per epoch
+  training_time               trip time per epoch, against the deadline
+  training_arrivals           share of test trips that reached the end
 
-The policy against constant targets (results/baselines_<trip>.json + eval summary):
-  energy_vs_time_<trip>       every constant target as a point, the RL policy on top
+The policy against constant targets (results/<trip>/baselines.json + eval summary):
+  energy_vs_time              every constant target as a point, the RL policy on top
 
-One evaluated trip (rl/evaluate.py: results[/return]/action_profile[_stochastic].csv):
-  speed_<trip>                train speed and speed limit along the route
-  actions_<trip>              the action the agent chose along the route
-  action_share_<trip>         how much of the trip time each action was used
-  notch_<trip>                the notch the simulator chose along the route
-  elevation_<trip>            route height profile, from the grade
-  energy_cumulative_<trip>    energy consumed along the route
-  energy_per_km_<trip>        energy consumed in each kilometre
+One evaluated trip (rl/evaluate.py: results/<trip>/action_profile[_stochastic].csv):
+  speed                       train speed and speed limit along the route
+  actions                     the action the agent chose along the route
+  action_share                how much of the trip time each action was used
+  notch                       the notch the simulator chose along the route
+  elevation                   route height profile, from the grade
+  energy_cumulative           energy consumed along the route
+  energy_per_km               energy consumed in each kilometre
+
+Every ERL copy together (results/<trip>/ of this repo and of each ../ERL-* copy):
+  ../comparison/comparison_table trip time and energy of the NeTrainSim driver, each
+                              copy's RL policy and the best on-time constant target,
+                              forward trip only, argmax and sampled actions side by
+                              side (TABLE_MODES); PNG, PDF and CSV in the comparison/ folder
+                              beside the ERL copies, rewritten on every run of this
+                              script
 
 Energy is always energy CONSUMED (what the RL optimises). Regenerated and net
 energy are reported by rl/evaluate.py only and are not plotted.
 
-Every chart is saved as PNG and PDF under results/plots/. A chart whose input is
-missing is skipped with the command that makes it.
+Every chart is saved as PNG and PDF under results/<trip>/plots/, trip = forward or
+return. A chart whose input is missing is skipped with the command that makes it.
 
 Usage:
     source venv/bin/activate
@@ -38,20 +46,28 @@ import json
 import os
 import re
 import sys
+import time
 
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.ticker import FuncFormatter
+from matplotlib.ticker import FuncFormatter, MultipleLocator
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _REPO)
-from rl.train_env import DEADLINE_STEPS, N_ACTIONS, action_label
+from rl.train_env import (
+    ARRIVAL_MARGIN_S,
+    DEADLINE_STEPS,
+    N_ACTIONS,
+    SCHEDULE_S,
+    action_label,
+)
 
-RESULTS = os.path.join(_REPO, "results")
-OUTDIR = os.path.join(RESULTS, "plots")
+RESULTS = os.path.join(_REPO, "results")  # results/forward/ and results/return/
+COPIES_DIR = os.path.dirname(_REPO)  # holds this repo and the other ERL-* copies
+COMPARISON_DIR = os.path.join(COPIES_DIR, "comparison")  # the cross-copy comparison table
 
 TRIP_NAMES = {"forward": "forward trip A→B", "return": "return trip B→A"}
 
@@ -60,7 +76,12 @@ BLUE = "#2a78d6"
 GREY = "#8a8984"
 RED = "#d1453b"
 INK = "#1b1b19"
+MUTED = "#5f5e5a"  # secondary text in the comparison table
 FIGSIZE = (7.0, 3.2)
+# Charts with every ERL copy: one colour per action space, the same in every chart;
+# others get the next free one.
+RUN_COLORS = {7: "#2a78d6", 19: "#eb6834", 87: "#1baf7a"}
+SPARE_COLORS = ["#eda100", "#e87ba4", "#6250d6"]
 
 plt.rcParams.update(
     {
@@ -94,11 +115,13 @@ plt.rcParams.update(
 thousands = FuncFormatter(lambda v, _pos: f"{v:,.0f}")
 
 
-def save(fig, name: str) -> str:
-    os.makedirs(OUTDIR, exist_ok=True)
-    png = os.path.join(OUTDIR, f"{name}.png")
+def save(fig, name: str, trip: str) -> str:
+    """Write results/<trip>/plots/<name>.png and .pdf."""
+    outdir = plots_dir(trip)
+    os.makedirs(outdir, exist_ok=True)
+    png = os.path.join(outdir, f"{name}.png")
     fig.savefig(png)
-    fig.savefig(os.path.join(OUTDIR, f"{name}.pdf"))
+    fig.savefig(os.path.join(outdir, f"{name}.pdf"))
     plt.close(fig)
     return png
 
@@ -116,8 +139,35 @@ def hours_minutes(seconds: float) -> str:
     return f"{minutes // 60} h {minutes % 60:02d} min"
 
 
+def hr_min(seconds: float) -> str:
+    """Trip time for axes and legends: '3hr', '2hr 30mins', '2hr 1min'."""
+    h, m = divmod(round(seconds / 60), 60)
+    if m == 0:
+        return f"{h}hr"
+    return f"{h}hr {m}min{'' if m == 1 else 's'}"
+
+
 def results_dir(trip: str) -> str:
-    return os.path.join(RESULTS, "return") if trip == "return" else RESULTS
+    """Everything of one trip: data files here, charts in plots/."""
+    return os.path.join(RESULTS, trip)
+
+
+def plots_dir(trip: str) -> str:
+    return os.path.join(results_dir(trip), "plots")
+
+
+def erl_copies() -> list:
+    """This repo and every other ERL copy next to it (../ERL-*)."""
+    repos = {os.path.realpath(_REPO)}
+    repos |= {os.path.realpath(p) for p in glob.glob(os.path.join(COPIES_DIR, "ERL-*"))}
+    return sorted(repos)
+
+
+def assign_colors(runs: list) -> None:
+    """Give each run (a dict with n_actions) the colour of its action space."""
+    spare = iter(SPARE_COLORS)
+    for r in runs:
+        r["color"] = RUN_COLORS.get(r["n_actions"]) or next(spare, GREY)
 
 
 # ── data loaders ─────────────────────────────────────────────────────────────
@@ -125,7 +175,7 @@ def results_dir(trip: str) -> str:
 
 def load_baselines(trip: str):
     """Constant-target trips measured by rl/run_baselines.py (arrived ones only)."""
-    path = os.path.join(RESULTS, f"baselines_{trip}.json")
+    path = os.path.join(results_dir(trip), "baselines.json")
     if not os.path.isfile(path):
         return None
     with open(path) as f:
@@ -133,9 +183,9 @@ def load_baselines(trip: str):
     return sorted(records, key=lambda r: r["action"]) or None
 
 
-def best_on_time_baseline(baselines):
-    """The lowest-energy constant target that arrives before the deadline."""
-    on_time = [r for r in baselines or [] if r["steps"] <= DEADLINE_STEPS]
+def best_on_time_baseline(trip, baselines):
+    """The lowest-energy constant target that arrives before the trip's deadline."""
+    on_time = [r for r in baselines or [] if r["steps"] <= DEADLINE_STEPS[trip]]
     return min(on_time, key=lambda r: r["energy_kwh"]) if on_time else None
 
 
@@ -143,7 +193,11 @@ def load_profile(trip: str):
     """Per-second profile from rl/evaluate.py: the sampled run if present, else argmax.
 
     Returns (columns, summary, actions_label) or None."""
-    for suffix, label in (("_stochastic", "sampled actions"), ("", "argmax actions")):
+    # the run is named after its action space, e.g. "7-actions"
+    for suffix, label in (
+        ("_stochastic", f"{N_ACTIONS}-actions"),
+        ("", f"{N_ACTIONS}-actions, argmax"),
+    ):
         path = os.path.join(results_dir(trip), f"action_profile{suffix}.csv")
         if not os.path.isfile(path):
             continue
@@ -261,7 +315,7 @@ def fig_training_reward(trip, train):
     )
     ax.yaxis.set_major_formatter(thousands)
     ax.legend(loc="lower right")
-    return save(fig, f"training_reward_{trip}")
+    return save(fig, "training_reward", trip)
 
 
 def fig_training_energy(trip, train, baselines):
@@ -275,7 +329,7 @@ def fig_training_energy(trip, train, baselines):
     ax.plot(
         train["epoch"], train["energy"], color=BLUE, marker="o", ms=3, label="RL policy"
     )
-    best = best_on_time_baseline(baselines)
+    best = best_on_time_baseline(trip, baselines)
     if best:
         ax.axhline(
             best["energy_kwh"],
@@ -286,7 +340,7 @@ def fig_training_energy(trip, train, baselines):
         )
     ax.yaxis.set_major_formatter(thousands)
     ax.legend(loc="upper left", bbox_to_anchor=(0, -0.2), ncol=2)  # below the chart
-    return save(fig, f"training_energy_{trip}")
+    return save(fig, "training_energy", trip)
 
 
 def fig_training_time(trip, train):
@@ -301,15 +355,15 @@ def fig_training_time(trip, train):
         train["epoch"], train["time"], color=BLUE, marker="o", ms=3, label="RL policy"
     )
     ax.axhline(
-        DEADLINE_STEPS,
+        DEADLINE_STEPS[trip],
         color=RED,
         ls="--",
         lw=1.2,
-        label=f"deadline {DEADLINE_STEPS:,} s",
+        label=f"deadline {DEADLINE_STEPS[trip]:,} s",
     )
     ax.yaxis.set_major_formatter(thousands)
     ax.legend(loc="upper left", bbox_to_anchor=(0, -0.2), ncol=2)  # below the chart
-    return save(fig, f"training_time_{trip}")
+    return save(fig, "training_time", trip)
 
 
 def fig_training_arrivals(trip, train):
@@ -320,7 +374,7 @@ def fig_training_arrivals(trip, train):
     )
     ax.plot(train["epoch"], train["arrived_pct"], color=BLUE, marker="o", ms=3)
     ax.set_ylim(0, 105)
-    return save(fig, f"training_arrivals_{trip}")
+    return save(fig, "training_arrivals", trip)
 
 
 # ── the policy against constant targets ──────────────────────────────────────
@@ -331,7 +385,7 @@ def fig_energy_vs_time(trip, baselines, profile):
         return None
     fig, ax = new_chart(
         f"Energy vs trip time, {TRIP_NAMES[trip]}",
-        "trip time (s)",
+        "trip time",
         "energy consumed (kWh)",
     )
     times = [r["steps"] for r in baselines]
@@ -345,7 +399,8 @@ def fig_energy_vs_time(trip, baselines, profile):
         edgecolors=GREY,
         linewidths=1.2,
         zorder=2,
-        label="constant target (whole trip)",
+        label="constant target: the train holds the labelled % of the speed limit\n"
+        "for the whole trip (60% = 60 % of the limit everywhere)",
     )
     for r in baselines:
         ax.annotate(
@@ -358,11 +413,12 @@ def fig_energy_vs_time(trip, baselines, profile):
             color=GREY,
         )
     ax.axvline(
-        DEADLINE_STEPS,
+        DEADLINE_STEPS[trip],
         color=RED,
         ls="--",
         lw=1.2,
-        label=f"deadline {DEADLINE_STEPS:,} s",
+        label=f"deadline {hr_min(DEADLINE_STEPS[trip])}: {ARRIVAL_MARGIN_S // 60} min "
+        f"before the {hr_min(SCHEDULE_S[trip])} timetable",
     )
     if profile is not None and profile[1] is not None:
         s = profile[1]
@@ -373,12 +429,15 @@ def fig_energy_vs_time(trip, baselines, profile):
             color=BLUE,
             zorder=3,
             label=f"RL policy ({profile[2]}): {s['energy_consumed_kwh']:,.0f} kWh, "
-            f"{s['trip_time_s']:,} s",
+            f"{hr_min(s['trip_time_s'])}",
         )
-    ax.xaxis.set_major_formatter(thousands)
+    # trip time as hours and minutes, a tick every 30 min (every hour if wide)
+    span = max(times) - min(times)
+    ax.xaxis.set_major_locator(MultipleLocator(1800 if span <= 4 * 3600 else 3600))
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _pos: hr_min(v)))
     ax.yaxis.set_major_formatter(thousands)
-    ax.legend(loc="upper left", bbox_to_anchor=(0, -0.2), ncol=2)  # below the chart
-    return save(fig, f"energy_vs_time_{trip}")
+    ax.legend(loc="upper left", bbox_to_anchor=(0, -0.2), ncol=1)  # below the chart
+    return save(fig, "energy_vs_time", trip)
 
 
 # ── one evaluated trip ───────────────────────────────────────────────────────
@@ -404,7 +463,7 @@ def fig_speed(trip, profile):
     ax.set_xlim(0, p["km"][-1])
     ax.set_ylim(0, max(p["speed_limit_mps"].max(), p["speed_mps"].max()) * 1.08)
     ax.legend(loc="upper right", ncol=2)
-    return save(fig, f"speed_{trip}")
+    return save(fig, "speed", trip)
 
 
 def fig_actions(trip, profile):
@@ -421,7 +480,7 @@ def fig_actions(trip, profile):
     ax.set_yticklabels([action_label(a) for a in range(N_ACTIONS)])
     ax.set_ylim(-0.5, N_ACTIONS - 0.5)
     ax.set_xlim(0, p["km"][-1])
-    return save(fig, f"actions_{trip}")
+    return save(fig, "actions", trip)
 
 
 def fig_action_share(trip, profile):
@@ -443,7 +502,7 @@ def fig_action_share(trip, profile):
         ax.text(v + 0.5, y, f"{v:.0f} %", va="center", fontsize=8.5, color=INK)
     ax.invert_yaxis()
     ax.set_xlim(0, max(share.max() * 1.15, 10))
-    return save(fig, f"action_share_{trip}")
+    return save(fig, "action_share", trip)
 
 
 def fig_notch(trip, profile):
@@ -459,7 +518,7 @@ def fig_notch(trip, profile):
     ax.set_yticks(range(9))
     ax.set_ylim(-0.3, 8.3)
     ax.set_xlim(0, p["km"][-1])
-    return save(fig, f"notch_{trip}")
+    return save(fig, "notch", trip)
 
 
 def fig_elevation(trip, profile):
@@ -477,7 +536,7 @@ def fig_elevation(trip, profile):
     ax.fill_between(p["km"], height, height.min(), color=GREY, alpha=0.25, lw=0)
     ax.plot(p["km"], height, color=INK, lw=1.0)
     ax.set_xlim(0, p["km"][-1])
-    return save(fig, f"elevation_{trip}")
+    return save(fig, "elevation", trip)
 
 
 def fig_energy_cumulative(trip, profile):
@@ -502,7 +561,7 @@ def fig_energy_cumulative(trip, profile):
     ax.set_xlim(0, km[-1])
     ax.yaxis.set_major_formatter(thousands)
     ax.legend(loc="upper left")
-    return save(fig, f"energy_cumulative_{trip}")
+    return save(fig, "energy_cumulative", trip)
 
 
 def fig_energy_per_km(trip, profile):
@@ -519,7 +578,296 @@ def fig_energy_per_km(trip, profile):
     )
     ax.bar(edges[:-1] + 0.5, per_km, width=0.8, color=BLUE)
     ax.set_xlim(0, km[-1])
-    return save(fig, f"energy_per_km_{trip}")
+    return save(fig, "energy_per_km", trip)
+
+
+# ── comparison table: every ERL copy, forward trip ──────────────────────────
+# Forward only: the return trip is left out of the table on purpose.
+TABLE_TRIP = "forward"
+# Column groups: each RL policy driven with argmax and with sampled actions
+# (rl/evaluate.py without and with --stochastic): (key, eval file suffix, title).
+# The driver and the constant target have no such choice, so both groups show the
+# same numbers for them.
+TABLE_MODES = (
+    ("argmax", "", "Argmax actions"),
+    ("sampled", "_stochastic", "Sampled actions"),
+)
+
+
+def h_min(seconds: float) -> str:
+    """Trip time for the table: '1 h 35 min', '9 min'."""
+    h, m = divmod(round(seconds / 60), 60)
+    return f"{h} h {m} min" if h else f"{m} min"
+
+
+def table_cell(trip: str, time_s, kwh, arrived=True, note=None) -> dict:
+    late_s = int(time_s) - DEADLINE_STEPS[trip]
+    return {
+        "time_s": int(time_s),
+        "kwh": float(kwh),
+        "arrived": arrived,
+        "on_time": arrived and late_s <= 0,
+        "late_s": max(late_s, 0),
+        "note": note,
+    }
+
+
+def training_time(repo: str, trip: str):
+    """(minutes, epochs) of the copy's newest finished training of this trip, as
+    rl/train.py prints them at the end of its log; None if there is none."""
+    pattern = "train_return_*.log" if trip == "return" else "train_run_*.log"
+    logs = sorted(glob.glob(os.path.join(repo, "logs", pattern)), key=os.path.getmtime)
+    if not logs:
+        return None
+    with open(logs[-1], errors="replace") as f:
+        txt = f.read().replace("\r", "\n")
+    done = re.search(r"Training complete in ([\d.]+) min", txt)
+    if not done:
+        return None  # still running, or stopped before the end
+    # "Epochs run" since early stopping; older logs: the last epoch header
+    epochs = re.findall(r"Epochs run\s*:\s*(\d+)", txt) or re.findall(
+        r"^\s*Epoch\s+(\d+)/\d+", txt, re.MULTILINE
+    )
+    return float(done.group(1)), int(epochs[-1]) if epochs else None
+
+
+def comparison_rows() -> list:
+    """One row per run, with a cell per action mode (TABLE_MODES; missing if that
+    mode was not evaluated): the NeTrainSim driver, each ERL copy's RL policy and
+    the best on-time constant target of all copies, on the forward trip."""
+    trip = TABLE_TRIP
+    driver = {"run": "NeTrainSim driver", "kind": "driver", "color": INK}
+    constant = {"run": "Best on-time constant", "kind": "constant", "color": GREY}
+    rl, records, newest, driver_cell = {}, [], 0.0, None
+    for repo in erl_copies():
+        d = os.path.join(repo, "results", trip)
+        run = None
+        for mode, suffix, _title in TABLE_MODES:
+            path = os.path.join(d, f"eval_summary{suffix}.json")
+            if os.path.isfile(path):
+                with open(path) as f:
+                    s = json.load(f)
+                run = f"RL policy ({s['policy']})"
+                row = rl.setdefault(
+                    run, {"run": run, "kind": "rl", "n_actions": s.get("n_actions")}
+                )
+                row[mode] = table_cell(
+                    trip,
+                    s["trip_time_s"],
+                    s["energy_consumed_kwh"],
+                    s.get("arrived", True),
+                )
+        if run:
+            rl[run]["training"] = training_time(repo, trip)
+        # the driver is the same in every copy: the newest compare_driver.py run
+        path = os.path.join(d, "compare_driver.json")
+        if os.path.isfile(path) and os.path.getmtime(path) > newest:
+            with open(path) as f:
+                c = json.load(f)
+            t = c["runs"].get("NeTrainSim driver")
+            if t:
+                newest = os.path.getmtime(path)
+                driver_cell = table_cell(
+                    trip, t["trip_time_s"], t["energy_consumed_kwh"]
+                )
+                # the driver may run on its own route files (e.g. oct-2026)
+                route = c.get("driver_route")
+                driver["run"] = "NeTrainSim driver" + (f" ({route})" if route else "")
+        path = os.path.join(d, "baselines.json")
+        if os.path.isfile(path):
+            with open(path) as f:
+                records += [
+                    r for r in json.load(f)["records"] if r.get("arrived", True)
+                ]
+    best = best_on_time_baseline(trip, records)
+    for mode, _suffix, _title in TABLE_MODES:
+        if driver_cell:
+            driver[mode] = driver_cell
+        if best:
+            constant[mode] = table_cell(
+                trip,
+                best["steps"],
+                best["energy_kwh"],
+                note=f"target {round(100 * best['target_frac'])} %",
+            )
+    runs = sorted(
+        rl.values(), key=lambda r: (r["n_actions"] is None, r["n_actions"] or 0)
+    )
+    assign_colors(runs)
+    return [driver, *runs, constant]
+
+
+def fig_comparison_table(rows: list):
+    """The table as one figure, laid out in inches from the top left."""
+    row_h, top = 0.5, 1.1
+    width, height = 6.1 + 2.2 * (len(TABLE_MODES) - 1), top + row_h * len(rows) + 0.91
+    fig = plt.figure(figsize=(width, height))
+    ax = fig.add_axes((0, 0, 1, 1))
+    ax.set_xlim(0, width)
+    ax.set_ylim(height, 0)
+    ax.axis("off")
+
+    def text(x, y, s, ha="right", size=11, color=INK, bold=False):
+        ax.text(
+            x,
+            y,
+            s,
+            ha=ha,
+            va="center",
+            fontsize=size,
+            color=color,
+            fontweight="bold" if bold else "normal",
+        )
+
+    # right edges of the training column and of the trip time and kWh columns of
+    # each action mode
+    train_x = 3.85
+    cols = {
+        mode: (5.2 + 2.2 * k, 6.0 + 2.2 * k)
+        for k, (mode, _suffix, _title) in enumerate(TABLE_MODES)
+    }
+    titles = {mode: title for mode, _suffix, title in TABLE_MODES}
+    # bold: per column group, the on-time RL run with the least energy, when it
+    # beats the driver
+    bold = {}
+    for mode in cols:
+        on_time = [
+            r for r in rows if r["kind"] == "rl" and r.get(mode, {}).get("on_time")
+        ]
+        if on_time:
+            best = min(on_time, key=lambda r: r[mode]["kwh"])
+            drv = rows[0].get(mode)
+            if drv is None or best[mode]["kwh"] < drv["kwh"]:
+                bold[mode] = best
+
+    text(0.1, 0.85, "Run", ha="left", size=10, color=MUTED, bold=True)
+    text(train_x, 0.85, "Training", size=10, color=MUTED, bold=True)
+    for mode, (t_x, e_x) in cols.items():
+        mid = (t_x - 1.0 + e_x) / 2
+        text(mid, 0.22, titles[mode], ha="center", size=12.5, bold=True)
+        text(
+            mid,
+            0.48,
+            f"{TABLE_TRIP} trip, deadline {h_min(DEADLINE_STEPS[TABLE_TRIP])}",
+            ha="center",
+            size=9.5,
+            color=MUTED,
+        )
+        text(t_x, 0.85, "Trip time", size=10, color=MUTED, bold=True)
+        text(e_x, 0.85, "kWh", size=10, color=MUTED, bold=True)
+    ax.hlines(top, 0.05, width - 0.05, color="#cfcfca", lw=0.9)
+
+    for i, row in enumerate(rows):
+        y = top + row_h * (i + 0.5)
+        ax.plot(0.17, y, "o", ms=6, color=row["color"])
+        text(0.32, y, row["run"], ha="left")
+        trained = row.get("training")
+        if trained:
+            minutes, epochs = trained
+            text(train_x, y - 0.09, f"{minutes:.0f} min")
+            if epochs:
+                text(train_x, y + 0.13, f"{epochs} epochs", size=9, color=MUTED)
+        else:
+            text(train_x, y, "–", color=MUTED)
+        for mode, (t_x, e_x) in cols.items():
+            cell = row.get(mode)
+            if cell is None:
+                text(t_x, y, "–", color=MUTED)
+                text(e_x, y, "–", color=MUTED)
+                continue
+            color, note = INK, cell["note"]
+            if not cell["arrived"]:
+                color, note = RED, "did not arrive"
+            elif not cell["on_time"]:
+                late = cell["late_s"]
+                color = RED
+                note = f"{late} s late" if late < 60 else f"{h_min(late)} late"
+            y_main = y - 0.09 if note else y
+            text(t_x, y_main, h_min(cell["time_s"]), color=color)
+            if note:
+                text(t_x, y + 0.13, note, size=9, color=RED if color == RED else MUTED)
+            text(e_x, y_main, f"{cell['kwh']:,.0f}", bold=bold.get(mode) is row)
+        ax.hlines(top + row_h * (i + 1), 0.05, width - 0.05, color="#e4e3df", lw=0.6)
+
+    notes = [
+        (
+            "RL policies: best checkpoint of each ERL copy, driven with argmax and with "
+            "sampled actions. kWh: energy consumed."
+        ),
+        (
+            f"Deadline: timetable minus {ARRIVAL_MARGIN_S // 60} min. Bold: least "
+            "energy among on-time RL runs in a column, when below the NeTrainSim driver."
+        ),
+        (
+            "Training: wall-clock minutes and epochs of each copy's newest forward "
+            "training (its rl/train.py log)."
+        ),
+        (
+            f"Updated {time.strftime('%Y-%m-%d %H:%M')} by rl/make_plots.py "
+            f"({os.path.basename(_REPO)})."
+        ),
+    ]
+    y = top + row_h * len(rows) + 0.25
+    for k, line in enumerate(notes):
+        text(0.1, y + 0.16 * k, line, ha="left", size=8, color=MUTED)
+    return fig
+
+
+def write_comparison_table():
+    """Write comparison_table.png, .pdf and .csv into ../comparison/; return the
+    PNG path, or None if no copy has an evaluated run yet."""
+    rows = comparison_rows()
+    if not any(r.get(mode) for r in rows[1:-1] for mode, *_ in TABLE_MODES):
+        return None
+    os.makedirs(COMPARISON_DIR, exist_ok=True)
+    base = os.path.join(COMPARISON_DIR, "comparison_table")
+    fig = fig_comparison_table(rows)
+    fig.savefig(base + ".png")
+    fig.savefig(base + ".pdf")
+    plt.close(fig)
+    with open(base + ".csv", "w", newline="") as f:
+        out = csv.writer(f)
+        out.writerow(
+            [
+                "trip",
+                "actions",
+                "run",
+                "trip_time_s",
+                "trip_time",
+                "deadline_s",
+                "arrived",
+                "on_time",
+                "late_s",
+                "energy_consumed_kwh",
+                "note",
+                "training_min",
+                "training_epochs",
+            ]
+        )
+        for row in rows:
+            # the driver and the constant target are the same in every mode
+            modes = [m for m, *_ in TABLE_MODES] if row["kind"] == "rl" else ["-"]
+            trained = row.get("training") or ("", "")
+            for mode in modes:
+                c = row.get(TABLE_MODES[0][0] if mode == "-" else mode)
+                if c:
+                    out.writerow(
+                        [
+                            TABLE_TRIP,
+                            mode,
+                            row["run"],
+                            c["time_s"],
+                            h_min(c["time_s"]),
+                            DEADLINE_STEPS[TABLE_TRIP],
+                            c["arrived"],
+                            c["on_time"],
+                            c["late_s"],
+                            round(c["kwh"], 2),
+                            c["note"] or "",
+                            *trained,
+                        ]
+                    )
+    return base + ".png"
 
 
 # ── main ─────────────────────────────────────────────────────────────────────
@@ -539,7 +887,7 @@ def main():
     )
     args = parser.parse_args()
 
-    print(f"writing charts to {os.path.relpath(OUTDIR, _REPO)}/\n")
+    print("writing charts to results/<trip>/plots/\n")
     made = total = 0
     for trip in ("forward", "return"):
         flag = " --return-trip" if trip == "return" else ""
@@ -578,11 +926,23 @@ def main():
             out = make(trip, *inputs)
             if out:
                 made += 1
-                print(f"  ✓ {name}_{trip}.png (+ .pdf)")
+                print(f"  ✓ {trip}/plots/{name}.png (+ .pdf)")
             else:
-                print(f"  – {name}_{trip}: no data, run: {howto}")
+                print(f"  – {trip}/plots/{name}: no data, run: {howto}")
         print()
     print(f"{made}/{total} charts written.")
+
+    table = write_comparison_table()
+    if table:
+        print(
+            f"comparison table of every ERL copy: {os.path.relpath(table, _REPO)} "
+            "(+ .pdf, .csv)"
+        )
+    else:
+        print(
+            "comparison table: no ERL copy has an evaluated run yet, run: "
+            "python rl/evaluate.py --stochastic"
+        )
 
 
 if __name__ == "__main__":

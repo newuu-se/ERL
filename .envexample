@@ -9,6 +9,17 @@ LINK_FILE="/path/to/links.bat"
 TRAIN_FILE="/path/to/trains.bat"
 TRAIN_RETURN_FILE="/path/to/train_return.bat"
 
+# Real-life speed of the train along the route (its speed column), for plots only:
+# compare_driver.py and the results viewer draw it. Never used by the simulator or training.
+REAL_SPEED_LINK_FILE="/path/to/real-speed/linksFile.dat"
+
+# NeTrainSim's own driver (rl/compare_driver.py only) runs the FORWARD trip on these
+# route files, the oct-2026 recording; its return trip uses the RL route above. The RL
+# training and evaluation never use them.
+DRIVER_NODE_FILE="/path/to/driver/nodesFile.dat"
+DRIVER_LINK_FILE="/path/to/driver/linksFile.dat"
+DRIVER_TRAIN_FILE="/path/to/driver/trainsFile.dat"
+
 LOGS_DIR="/path/to/logs"
 
 # RL reward configuration
@@ -18,4 +29,24 @@ RL_W_OVERSPEED=1.0
 RL_W_SMOOTH=0.15
 RL_W_ARRIVAL_BONUS=200.0
 RL_W_TIMEOUT_PENALTY=1500.0
+RL_ON_TIME_BONUS=2000.0
+RL_LATE_PENALTY=5000.0
+RL_W_LATE=5.0
 RL_ABLATE_TIME=0
+
+# Schedule: timetable running time per trip (s). The train must arrive at least
+# RL_ARRIVAL_MARGIN_S before it, so the deadline is the schedule minus the margin.
+RL_SCHEDULE_FORWARD_S=7980
+RL_SCHEDULE_RETURN_S=7860
+RL_ARRIVAL_MARGIN_S=300
+
+# Training length (rl/train.py, Tianshou's max_epochs + stop_fn): train up to
+# RL_MAX_EPOCH epochs, stop early once the test reward (an argmax trip) has not
+# risen above its best (by more than RL_MIN_DELTA) for RL_PATIENCE epochs, never
+# before RL_MIN_EPOCH. The entropy bonus fades to zero at RL_ENT_ANNEAL_END.
+# Forward and return trips both use these.
+RL_MAX_EPOCH=500
+RL_ENT_ANNEAL_END=140
+RL_MIN_EPOCH=140
+RL_PATIENCE=50
+RL_MIN_DELTA=0
