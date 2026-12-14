@@ -2,6 +2,77 @@
 
 This file provides guidance to coding agents working in this repository.
 
+## This copy: continuous action space (read first)
+
+- Action: `Box(0, 1, shape=(1,))`, one number a = target speed as a fraction of the
+  current limit; **a < 0.1 means coast** (`COAST_BELOW`, the discrete copies' lowest
+  target; sent as `{"coast": true}`), so the action set is coast plus 10–100 %. The
+  simulator service-brakes toward any target below the current speed
+  (simulator.cpp, cap = max(target, v - decel·dt)), so 0 < a < 0.1 would brake toward
+  a crawl. `step()` applies `effective_target` once at the top; `action_command`,
+  `action_label` and `target_change` apply it too (idempotent). Helpers in
+  `rl/train_env.py`: `action_value`, `effective_target`, `action_command`,
+  `action_label`, `action_for_percent` (0 or 10–100), `target_change`.
+- Policy: `ProbabilisticActorPolicy` + `ContinuousActorProbabilistic(unbounded=True)`
+  + `ContinuousCritic` (V(s)), Gaussian `Independent(Normal)`, `action_scaling=True`,
+  `action_bound_method="clip"`: raw output clipped to [-1, 1], a = (raw + 1) / 2, so
+  coast is raw < -0.8.
+- Target semantics (`RL_TARGET_SEMANTICS`, `TARGET_SEMANTICS`, `NeTrainSimEnv._command`):
+  `target` = the simulator's own (brake down to a × limit when faster); `floor` (in
+  `.env` since 2026-11-28) = coast instead of the target when, in the last reported
+  state, speed > a × limit + 0.01 m/s (`FLOOR_BAND_MPS`), or when the last second
+  braked (regen > 0, no energy consumed) under a target. The smoothness penalty and
+  the observation use the agent's own a; the simulator's `coasting` flag (and the
+  `coasting` column of `rl/evaluate.py`) shows the command actually sent.
+- Advantage (`RL_ADVANTAGE`, `ADVANTAGE`): `batch` (in `.env` since 2026-11-29) =
+  `BatchBaselinePPO`, Tianshou's PPO with `_add_returns_and_advantages` replaced by
+  `batch_baseline_advantage`: return-to-go (γ 0.9999, no bootstrap) minus the
+  leave-one-out mean of the update's other trips at the same decision number, 0 past
+  the update's shortest trip. It refuses truncated or unfinished episodes and any
+  episode whose first decision is not at the route start (obs[1] > 1e-3). Critic
+  targets/loss unchanged (GAE λ 0.95 targets); one Adam and the joint 0.5 gradient
+  clip still couple critic and actor, as before. `gae` (code
+  default) = plain PPO. Why: `../diagnostics/` (critic bias at no-effect decisions,
+  signal-to-noise per update 0.06 vs 0.6-1.0).
+- Each training run writes `run_config.json` (trip, target semantics, advantage, weights, start)
+  next to its checkpoints, and refuses to start in a folder that still holds `.pth`
+  files; `rl/evaluate.py` and `rl/reward_theory.py --checkpoint` warn when a
+  checkpoint (no `run_config.json` = "target") runs under other semantics;
+  `rl/make_plots.py` skips baselines measured under other semantics.
+- Episode end: arrival or the `MAX_STEPS` timeout, both `terminated=True`
+  (`truncated` is always False); `env.arrived` tells them apart. `RL_W_PACE=0` in
+  `.env` (code default 2.0).
+- Start (`rl/train.py` `SIGMA_INIT_A`, `MU_INIT_A[trip]`; env `RL_SIGMA_INIT_A`,
+  `RL_MU_INIT_A_FORWARD` = 0.85, `RL_MU_INIT_A_RETURN` = 0.75; the old
+  `RL_MU_INIT_A` raises): sigma_a = 0.02 (raw std 0.04, `sigma_param` = ln 0.04), the largest
+  measured value on {0.01, 0.02, 0.025, 0.03, 0.04, 0.05} at which all 8 sampled
+  forward trips at the cheapest on-time constant target (73 %) arrived by the deadline
+  (a boundary value, so `train_fn` prints `sigma_a` every epoch). Tianshou's default
+  (raw 1, sigma_a 0.5) made every sampled trip late whatever the mean. The mean is
+  the same in every state (mean-head weights × 0.01, Andrychowicz et al. 2021 /
+  Tianshou's mujoco_ppo example; bias 2·mu - 1); the first run used 0.95 on both
+  trips (the top target of the 87-action table). The discrete copies start from a uniform policy; with small
+  noise this policy is a local search, so it starts on the on-time side.
+- `ENT_COEF = 0.004 · ln 7 / ln 2`, kept only so the schedule matches the discrete
+  copies; not derived. For this Gaussian the entropy is 1.419 + `sigma_param`,
+  independent of the mean, so the bonus only pushes `sigma_param` (constant gradient,
+  no saturation). Annealing it to 0 by epoch 140 does not anneal the sampling noise:
+  sigma stays near `SIGMA_INIT_A` (Adam moves one parameter by about LR per step).
+  The test trip always takes the mean.
+- Smoothness penalty: `W_SMOOTH · |Δa| / 0.1` on the effective target, coast = 0.
+- Observation unchanged (19 floats); the last two are the previous effective a and a
+  coast flag ([0, 1] for any a < 0.1).
+- Optional training trace: `RL_TRACE_DIR` set → every train/test episode of
+  `rl/train.py` writes `<RL_TRACE_DIR>/<trip>/<train|test>_<stamp>_pid<pid>_ep<n>_<outcome>_<kWh>kWh.csv`,
+  one row per 15 s decision (a_policy, effective target, the simulator's coasting
+  flag, each reward term incl. r_smooth; rows sum to the episode reward). Off by
+  default; evaluate/baselines/reward_theory never write one.
+- `_envf` raises on a non-numeric `RL_*` value instead of silently using the default.
+- `.venv` is a symlink to `../../discrete-actions/ERL-7-actions/.venv`, so rebuilding
+  or deleting that copy's environment breaks this one; `uv sync` from this copy's
+  `uv.lock` creates its own.
+- The sections below were written for the older notch 0–8 version and are partly stale.
+
 ## Project Overview
 
 RL-based train energy optimization: a Tianshou PPO agent controls locomotive throttle
@@ -10,14 +81,14 @@ scheduled time window, minimizing total energy. Each notch is held for 15 simula
 seconds (action repeat), so an on-schedule trip is ~430 decisions.
 
 Two external checkouts plus this repo:
-1. **NeTrainSim** ([`newuu-se/NeTrainSim-adjusted`](https://github.com/newuu-se/NeTrainSim-adjusted))
+1. **NeTrainSim** ([`newuu-se/NeTrainSim`](https://github.com/newuu-se/NeTrainSim))
    — C++/Qt6 train simulator (GOST resistance, regenerative braking removed, interactive
-   RL mode via `-I`). **Not vendored**; referenced through `NTS_SIMULATOR_DIR`.
+   RL mode via `-I`). **Not vendored**; referenced through `NETRAINSIM_BIN`.
 2. **Route data** ([`newuu-se/train-routes`](https://github.com/newuu-se/train-routes),
    private) — nodes/links for the active route + the train consists. Referenced through
-   `NTS_DATA_DIR`.
+   `NODE_FILE`, `LINK_FILE`, `TRAIN_FILE` and `TRAIN_RETURN_FILE`.
 3. **This repo** — the RL layer only: `rl/` (Gymnasium env + Tianshou PPO training/eval
-   scripts), `requirements.txt`, `README.md`.
+   scripts), `requirements.txt` or `pyproject.toml` using [`uv`](https://docs.astral.sh/uv/), `README.md`.
 
 ## Repository Layout
 
@@ -33,13 +104,18 @@ rl/
   evaluate.py                    Loads checkpoint, runs greedy/stochastic episode → CSV
   run_baselines.py               Constant-notch frontier → results/baselines_<trip>.json
   make_plots.py                  The 4 figures → results/plots/ (PNG + PDF)
-  reward_theory.py               Closed-form reward-coefficient analysis (not in default flow)
-requirements.txt                 THE only dependency file (repo root). Python >= 3.10.
+  speed_plan.py                  Evaluated trip → speed plan per 50 m → results/<trip>/speed_plan_50m.csv
+                                 (--xlsx: both trips → results/speed_plan_50m.xlsx; needs openpyxl, not in requirements)
+  reward_theory.py               Reward agreement tests T1-T7, mean-action + sampled (not in default flow)
+  reference_profiles.json        Cheapest on-time floor profiles found 2026-11-28 (reward_theory candidates)
+requirements.txt                 The dependency file (repo root). Python >= 3.10.
+pyproject.toml                    Optional PEP 621 metadata (repo root)
+uv.lock                           Optional lockfile for uv (repo root)
 venv/                            Python virtualenv (gymnasium 1.1.1, tianshou 0.5.1, torch 2.x)
 ```
 
 ```
-$NTS_SIMULATOR_DIR/  (default ../NeTrainSim-adjusted — the simulator's own repo)
+NeTrainSim/  (the simulator's own repo)
   src/
     NeTrainSimConsole/main.cpp    CLI entry; `-I/--interactive` RL JSON loop lives here
     NeTrainSim/
@@ -54,13 +130,15 @@ $NTS_SIMULATOR_DIR/  (default ../NeTrainSim-adjusted — the simulator's own rep
         readwritenetwork.cpp      Parses .dat files; speed in m/s, length in meters
         netlink.cpp               freeFlowSpeed stored and used as m/s
   build-mac.sh / build-linux.sh  Build scripts (macOS / Linux)
+  Makefile / CMakeLists.txt       Build system. Makefile has scripts for macOS / Linux builds, 
+                                  running the simulator, and cleaning up.
 
-$NTS_DATA_DIR/       (default ../data — the route-data repo)
+train-routes/       (the route-data repo)
   real_data/                      ACTIVE dataset — 1503 nodes / 1502 links, 75,064 m
     nodesFile_real_data.dat       nodes (terminals 1 and 1503)
     linksFile_real_data.dat       ← what training uses
   netrainsim_v2/                  Mixed: the two trains files are ACTIVE, the rest is dead
-    trainsFile_rl.dat             ACTIVE — ER9E EMU (3 locos 1213 kW + 3 cars = 373 t),
+    trainsFile_rl.dat             ACTIVE — ER9E EMU (3 locos 1213 kW + 3 cars = 295 t),
                                   path repathed to 1→1503 for real_data
     train_return.dat              ACTIVE — same consist, reversed path (1503→1)
     nodesFile_v2_fixed.dat        superseded route (1500 nodes)
@@ -90,13 +168,13 @@ trip time, arrival rate), `fig_energy_time_tradeoff` (frontier + policy),
 
 ### NeTrainSim (C++)
 
-The simulator is a separate checkout (`$NTS_SIMULATOR_DIR`, default `../NeTrainSim-adjusted`).
+The simulator is a separate checkout (`$NTS_SIMULATOR_DIR`, default `../NeTrainSim`).
 Build it **in place**: the binary embeds an absolute `rpath` to `libNeTrainSimCore.dylib`, so
 moving or cloning an existing build tree makes it abort with `Library not loaded` — delete
 the build directory and rebuild instead.
 
-Linux: `./build-linux.sh` → binary at `build-linux/src/NeTrainSimConsole/NeTrainSim`.
-macOS: `brew install qt cmake`, then `./build-mac.sh`.
+Linux: `make linux` → binary at `build-linux/src/NeTrainSimConsole/NeTrainSim`.
+macOS: `brew install qt cmake`, then `make mac`.
 
 Run with the active data + trajectory export (from inside the simulator checkout; the `../data`
 paths assume the default sibling layout):
@@ -116,11 +194,11 @@ default `false` and produces no CSV.
 ### Data preparation
 
 None — there is no generation step. The two `.dat` files in `real_data/`, plus the two
-trains files, live in the route-data checkout (`$NTS_DATA_DIR`) and are used as-is.
+trains files, live in the route-data checkout (`train-routes`) and are used as-is.
 
-`rl/train_env.py` resolves them at import: `NTS_DATA_DIR` (default `../data`) must contain
-them; `NTS_SIMULATOR_DIR` (default `../NeTrainSim-adjusted`) is checked lazily only when a
-simulator process is actually spawned, so plotting works without a built simulator.
+`rl/train_env.py` resolves them at import: `train-routes` (a separate repo) must contain
+them; `NETRAINSIM_BIN` (default `../NeTrainSim/build-linux/src/NeTrainSimConsole/NeTrainSim`, or build-mac on macOS)
+is checked lazily only when a simulator process is actually spawned, so plotting works without a built simulator.
 
 `real_data` grades have NOT been spike-cleaned (the old dataset's
 `clean_grade_spikes.py` is gone — see git history). They span −3.49…+8.49 %, which is
@@ -135,9 +213,16 @@ Clone the two companion checkouts first (see *Repository Layout*); `rl/train_env
 them through `NTS_SIMULATOR_DIR` / `NTS_DATA_DIR`, defaulting to siblings of this repo.
 
 ```bash
-python3.12 -m venv venv              # REQUIRES Python >= 3.10 (PEP 604 unions);
-source venv/bin/activate             # macOS `python3` is 3.9 and will fail at import
+python3.12 -m venv .venv              # REQUIRES Python >= 3.10 (PEP 604 unions);
+source .venv/bin/activate             # macOS `python3` is 3.9 and will fail at import
 pip install -r requirements.txt      # the only dependency file
+python rl/train.py 2>&1 | tee logs/train_run_$(date +%Y%m%d_%H%M%S).log
+```
+or
+```bash
+uv venv -p 3.14
+source .venv/bin/activate
+uv sync
 python rl/train.py 2>&1 | tee logs/train_run_$(date +%Y%m%d_%H%M%S).log
 ```
 
@@ -154,7 +239,7 @@ print('OK')
 
 ## Data Files
 
-Active route data lives in `$NTS_DATA_DIR/real_data/`; the trains files sit alongside it
+Active route data lives in `train-routes` repo; the trains files sit alongside it
 (repathed `1→1503`). All files are ASCII, tab-separated, and
 hand-derived — there is no generator script. Formats below (unchanged between datasets).
 
@@ -194,14 +279,14 @@ Automatic Trains Definition
 Loco field order: `Count, Power(kW), TransmissionEff, NoOfAxles, AirDragCoeff, FrontalArea(m²), Length(m), GrossWeight(t), Type`
 Car field order:  `Count, NoOfAxles, AirDragCoeff, FrontalArea(m²), Length(m), GrossWeight(t), TareWeight(t), Type`
 Current config: ER9E EMU — 3 locos (1213 kW, 60 t, type 1 = electric) + 3 cars
-(2×78 t + 37 t) = 373 t. `trainsFile_rl.dat` runs path 1→1503; `train_return.dat` runs
+(2×39 t + 37 t) = 295 t. `trainsFile_rl.dat` runs path 1→1503; `train_return.dat` runs
 1503→1. Locomotive default max speed 33.33 m/s; route speed limits are the binding constraint.
 
 ## Architecture
 
 ### C++ Simulation Engine
 
-All paths in this subsection are relative to the simulator checkout (`$NTS_SIMULATOR_DIR`).
+All paths in this subsection are relative to the simulator checkout (`NeTrainSim` repo).
 
 **Entry point:** `src/NeTrainSimConsole/main.cpp` — QCommandLineParser, calls
 `SimulatorAPI::ContinuousMode::createNewSimulationEnvironmentFromFiles()`, then
@@ -330,14 +415,14 @@ policy = PPOPolicy(actor, critic, optim, dist_fn=torch.distributions.Categorical
 
 ## RL Design Decisions
 
-| Dimension | Choice | Rationale |
-|-----------|--------|-----------|
-| Action space | `Discrete(9)` notch 0–8, 15 s action repeat | Matches simulator internals; coarse control makes long-horizon credit assignment tractable |
-| State space | 9 normalized features (7 physics + 2 schedule) | Pace-penalty reward needs the clock in the obs (Markov) |
-| Reward | Dense per-step energy + pace penalty + terminal | Terminal-only deadline was ignored; raw progress reward biased toward speed |
-| Algorithm | PPO (`PPOPolicy`) | REINFORCE diverged; PPO + reward-norm stable |
-| Parallelism | `SubprocVectorEnv(8)` | Each env = one C++ subprocess |
-| Control mode | Phase 2 interactive (stdin/stdout JSON) | Real per-step physics control |
+| Dimension    | Choice                                          | Rationale                                                                                  |
+|--------------|-------------------------------------------------|--------------------------------------------------------------------------------------------|
+| Action space | `Discrete(9)` notch 0–8, 15 s action repeat     | Matches simulator internals; coarse control makes long-horizon credit assignment tractable |
+| State space  | 9 normalized features (7 physics + 2 schedule)  | Pace-penalty reward needs the clock in the obs (Markov)                                    |
+| Reward       | Dense per-step energy + pace penalty + terminal | Terminal-only deadline was ignored; raw progress reward biased toward speed                |
+| Algorithm    | PPO (`PPOPolicy`)                               | REINFORCE diverged; PPO + reward-norm stable                                               |
+| Parallelism  | `SubprocVectorEnv(8)`                           | Each env = one C++ subprocess                                                              |
+| Control mode | Phase 2 interactive (stdin/stdout JSON)         | Real per-step physics control                                                              |
 
 ## C++ Modifications (Phase 2 — DONE)
 
@@ -352,15 +437,15 @@ Implemented in:
   `trackGrade(%)×10×W_kN`; curve term `|curv°|×(700/1746.4)×W_kN`; regenerative
   braking removed (`getRegenerativeEffeciency` returns 0).
 
-Rebuild after C++ changes: `cd "${NTS_SIMULATOR_DIR:-../NeTrainSim-adjusted}" && ./build-linux.sh`
+Rebuild after C++ changes: `cd "../NeTrainSim}"` and ` ./build-linux.sh` or `make linux`
 
 ## Key Data Facts
 
-- Route (ACTIVE, `$NTS_DATA_DIR/real_data/`): 75.064 km, 1503 nodes, 1502 links, 34–66 m per segment.
+- Route (ACTIVE, `train-routes/real_data/`): 75.064 km, 1503 nodes, 1502 links, 34–66 m per segment.
   Input files: `real_data/{nodesFile_real_data, linksFile_real_data}.dat`
   + `netrainsim_v2/trainsFile_rl.dat` (path 1→1503), both inside the route-data checkout.
 - Train: ER9E electric multiple unit — 3 locos (1213 kW, 60 t, type 1 = electric) +
-  3 cars (2×78 t + 37 t) = 373 t; links have `hasCatenary=1`
+  3 cars (2×39 t + 37 t) = 295 t; links have `hasCatenary=1`
 - Speed limits: near-continuous, 1.42–21.16 m/s (5–76 km/h), 960 distinct values, mean
   12.31 m/s. NOT the four zones of the old data. Possibly a MEASURED speed profile rather
   than legal limits — unconfirmed, and it matters: the sim treats the column as a hard cap,
@@ -396,13 +481,13 @@ Rebuild after C++ changes: `cd "${NTS_SIMULATOR_DIR:-../NeTrainSim-adjusted}" &&
 ```bash
 # 1. Verify simulator runs with the active data
 #    Both dirs default to siblings of this repo when the env vars are unset.
-SIM="$(cd "${NTS_SIMULATOR_DIR:-../NeTrainSim-adjusted}" && pwd)"
-DATA="$(cd "${NTS_DATA_DIR:-../data}" && pwd)"
+SIM="$(cd "../NeTrainSim" && pwd)"
+DATA="$(cd "../train-routes/real_data" && pwd)"
 cd "$SIM" && mkdir -p res
 ./build-linux/src/NeTrainSimConsole/NeTrainSim \
-  -n "$DATA/real_data/nodesFile_real_data.dat" \
-  -l "$DATA/real_data/linksFile_real_data.dat" \
-  -t "$DATA/netrainsim_v2/trainsFile_rl.dat" \
+  -n "train-routes/real_data/nodesFile_real_data.dat" \
+  -l "train-routes/real_data/linksFile_real_data.dat" \
+  -t "train-routes/netrainsim_v2/trainsFile_rl.dat" \
   -o res -e true -p 1.0        # note: -e takes 'true', not a bare flag
 ls res/trainTrajectory_*.csv
 
