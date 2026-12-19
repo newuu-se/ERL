@@ -98,7 +98,7 @@ the 74.9 km Tashkent–Khodjikent route. The train is simulated second by second
 ```bash
 git clone -b interactive-mode-speed https://github.com/newuu-se/NeTrainSim
 git clone https://github.com/newuu-se/train-routes
-git clone -b continuous-action-floor https://github.com/newuu-se/ERL
+git clone https://github.com/newuu-se/rail-energy-saving-rl-model
 ```
 
 The simulator must be the `interactive-mode-speed` branch: it understands the target-speed
@@ -129,7 +129,7 @@ The last line checks the binary that `NETRAINSIM_BIN` must point to.
 ### 3. Python environment (Python 3.14)
 
 ```bash
-cd ERL
+cd rail-energy-saving-rl-model
 uv sync          # creates .venv from uv.lock
 ```
 
@@ -249,7 +249,7 @@ tagged `policy-vX.Y.Z`, so they stay apart from code releases. The inference ser
 downloads them when its Docker image is built:
 
 ```
-https://github.com/newuu-se/ERL/releases/download/policy-v1.0.0/erl-policies.tar.gz
+https://github.com/newuu-se/rail-energy-saving-rl-model/releases/download/policy-v1.0.0/erl-policies.tar.gz
 ```
 
 The asset `erl-policies.tar.gz` contains these files:
