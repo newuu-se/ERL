@@ -100,7 +100,7 @@ Training uses PPO from [Tianshou](https://github.com/thu-ml/tianshou); Python dr
 ```bash
 git clone https://github.com/newuu-se/uzrail-interactive-simulator NeTrainSim
 git clone https://github.com/newuu-se/uzrail-route-data
-git clone https://github.com/newuu-se/rail-energy-saving-rl-model
+git clone https://github.com/newuu-se/uzrail-energy-saving-rl-model
 ```
 
 The simulator is UzRailSim-Interactive, a modified NeTrainSim that understands the
@@ -133,7 +133,7 @@ The last line checks the binary that `NETRAINSIM_BIN` must point to.
 ### 3. Python environment (Python 3.14)
 
 ```bash
-cd rail-energy-saving-rl-model
+cd uzrail-energy-saving-rl-model
 uv sync          # creates .venv from uv.lock
 ```
 
@@ -253,7 +253,7 @@ tagged `policy-vX.Y.Z`, so they stay apart from code releases. The inference ser
 downloads them when its Docker image is built:
 
 ```
-https://github.com/newuu-se/rail-energy-saving-rl-model/releases/download/policy-v1.0.0/erl-policies.tar.gz
+https://github.com/newuu-se/uzrail-energy-saving-rl-model/releases/download/policy-v1.0.0/erl-policies.tar.gz
 ```
 
 The asset `erl-policies.tar.gz` contains these files:
