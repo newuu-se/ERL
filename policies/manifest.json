@@ -1,0 +1,7 @@
+{
+  "version": "1.0.0",
+  "candidate": "policy-v1.0.0-rc.1",
+  "sha256": "167439757c8e6630a7ae735d0d3d7d7781395a4e2343570134f090d8ad6577c2",
+  "title": "Policies v1.0.0 (Tashkent–Khodjikent, forward + return)",
+  "notes": "Trained ERL policies for the Tashkent–Khodjikent line, used by newuu-se/erl-inference-server.\n\n- forward (Tashkent → Khodjikent): trained 2026-11-29, deadline_s 7680\n- return (Khodjikent → Tashkent): trained 2026-11-29, deadline_s 7560\n\nBoth: continuous action, target semantics \"floor\", batch advantage. Layout and loading contract: README, \"Published policies\"."
+}

@@ -1,0 +1,69 @@
+# Publishes policy-v<version> from policies/manifest.json when main gets a version
+# that has no release yet: it checks the release candidate's asset again and
+# publishes the same bytes, so the release is exactly what was tested.
+# Pushes whose version is already released do nothing; releases are never edited.
+name: Release policies
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+# Two quick pushes to main must not both try to create the same release.
+concurrency: release-policies
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Is this version released yet?
+        id: version
+        run: |
+          tag="policy-v$(jq -er .version policies/manifest.json)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "released=true" >> "$GITHUB_OUTPUT"
+            echo "$tag is already released; nothing to do"
+          else
+            echo "released=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.version.outputs.released == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - if: steps.version.outputs.released == 'false'
+        name: Install torch (CPU) and tianshou
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install "$(grep -o '^tianshou==[^ ]*' requirements.txt)"
+      - if: steps.version.outputs.released == 'false'
+        name: Download and check the release candidate
+        run: |
+          scripts/fetch_policies.sh
+          python scripts/check_policies.py erl-policies.tar.gz
+      - if: steps.version.outputs.released == 'false'
+        name: Publish the release
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          # Notes: the manifest's text, then the hashes the inference server pins.
+          mkdir unpacked && tar -xzf erl-policies.tar.gz -C unpacked
+          {
+            jq -r .notes policies/manifest.json
+            echo
+            echo "Tested as $(jq -r .candidate policies/manifest.json)."
+            echo
+            echo '```'
+            sha256sum erl-policies.tar.gz
+            (cd unpacked && sha256sum policies/*/*)
+            echo '```'
+          } > notes.md
+          gh release create "$TAG" erl-policies.tar.gz \
+            --title "$(jq -r .title policies/manifest.json)" \
+            --notes-file notes.md \
+            --target "$GITHUB_SHA"
