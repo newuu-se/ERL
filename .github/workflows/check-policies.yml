@@ -1,0 +1,32 @@
+# Checks the policy asset that policies/manifest.json names (its release candidate,
+# or the release once published) on every pull request into develop or main.
+# It runs on every PR, with no path filter, so it can be a required status check:
+# a required check that a path filter skips would leave PRs waiting forever.
+name: Check policies
+
+on:
+  pull_request:
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      # CPU torch keeps the download small; tianshou's version comes from
+      # requirements.txt so CI loads policies with the version training used.
+      - name: Install torch (CPU) and tianshou
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install "$(grep -o '^tianshou==[^ ]*' requirements.txt)"
+      - name: Download the asset the manifest names
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/fetch_policies.sh
+      - run: python scripts/check_policies.py erl-policies.tar.gz
