@@ -33,6 +33,8 @@ logs/
 # NeTrainSim's own trainSummary / trajectory files (NETRAINSIM_OUTPUT_DIR)
 netrainsim-output/
 *.log
+# policy release asset (scripts/package_policies.sh); it only goes into GitHub Releases
+erl-policies.tar.gz
 
 # ---------------------------------------------------------------------------
 # Local environment
