@@ -99,12 +99,12 @@ Training uses PPO from [Tianshou](https://github.com/thu-ml/tianshou); Python dr
 
 ```bash
 git clone https://github.com/newuu-se/uzrail-interactive-simulator NeTrainSim
-git clone https://github.com/newuu-se/train-routes
+git clone https://github.com/newuu-se/uzrail-route-data
 git clone https://github.com/newuu-se/rail-energy-saving-rl-model
 ```
 
 The simulator is UzRailSim-Interactive, a modified NeTrainSim that understands the
-target-speed and coast commands; the original NeTrainSim does not. The route files are in `train-routes/tash-khodji/netrainsim_v2/`:
+target-speed and coast commands; the original NeTrainSim does not. The route files are in `uzrail-route-data/tash-khodji/netrainsim_v2/`:
 
 | File | Contents |
 |---|---|
