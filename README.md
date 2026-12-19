@@ -1,14 +1,16 @@
-# ERL: continuous action space
+# Rail Energy-Saving RL Model Training
 
-Reinforcement learning for energy-efficient driving of an electric train. Every 15 seconds
-a PPO agent (Tianshou) sets **one number: the target speed as a share of the current speed
-limit**, or coasts. The goal is the least energy while still arriving by the deadline on
-the 74.9 km Tashkent–Khodjikent route. The train is simulated second by second in
-**NeTrainSim**, a C++ train simulator that Python drives over a JSON pipe.
+Trains and publishes a reinforcement learning (RL) model that suggests target speeds to the driver of an electric train, so that the train uses less energy and still arrives on time. Training runs on the 74.9 km Tashkent–Khodjikent line in [UzRailSim-Interactive](https://github.com/newuu-se/uzrail-interactive-simulator). The trained policies are published as GitHub Releases; [erl-inference-server](https://github.com/newuu-se/erl-inference-server) serves them, and this repository does not.
 
-- **Discrete versions:** the 7-, 19- and 87-action versions, which choose from a fixed
-  table of targets, are on branch `discrete-action-space`.
-- **Not `continuous-action-space`:** that branch is a separate continuous version.
+## What it does
+
+- **Target speed every 15 seconds**: the model gives one number, the target speed as a share of the current speed limit, or tells the driver to coast.
+- **Least energy by the deadline**: the reward charges for energy used and penalizes a late arrival, so the model learns where to drive and where to coast.
+- **Both directions**: one policy for Tashkent → Khodjikent and one for the return.
+- **Result**: forward, 8.5 % less energy than the best constant target speed that still arrives on time (see [Results](#results-floor-rule-run-of-29-nov-2026)).
+- **Speed plan for drivers**: a trained trip can be exported as a speed plan per 50 m of track (CSV or Excel).
+
+Training uses PPO from [Tianshou](https://github.com/thu-ml/tianshou); Python drives the simulator one second at a time over a JSON pipe.
 
 ---
 
@@ -96,13 +98,13 @@ the 74.9 km Tashkent–Khodjikent route. The train is simulated second by second
 ### 1. Get the simulator, the route data and this branch
 
 ```bash
-git clone -b interactive-mode-speed https://github.com/newuu-se/NeTrainSim
-git clone https://github.com/newuu-se/train-routes
-git clone https://github.com/newuu-se/rail-energy-saving-rl-model
+git clone https://github.com/newuu-se/uzrail-interactive-simulator NeTrainSim
+git clone https://github.com/newuu-se/uzrail-route-data
+git clone https://github.com/newuu-se/uzrail-energy-saving-rl-model
 ```
 
-The simulator must be the `interactive-mode-speed` branch: it understands the target-speed
-and coast commands. The route files are in `train-routes/tash-khodji/netrainsim_v2/`:
+The simulator is UzRailSim-Interactive, a modified NeTrainSim that understands the
+target-speed and coast commands; the original NeTrainSim does not. The route files are in `uzrail-route-data/tash-khodji/netrainsim_v2/`:
 
 | File | Contents |
 |---|---|
@@ -122,14 +124,16 @@ ls NeTrainSim/build/src/NeTrainSimConsole/NeTrainSim
 
 The last line checks the binary that `NETRAINSIM_BIN` must point to.
 
-- **Linux:** install cmake, qt6-base-dev and uv, then run the same two cmake commands.
+- **Linux:** install cmake, qt6-base-dev and uv, then run the same two cmake commands, or
+  use the prebuilt binary from the simulator's
+  [releases](https://github.com/newuu-se/uzrail-interactive-simulator/releases).
 - **Build in place:** the binary stores an absolute path to its library. A moved or copied
   build stops at startup with `Library not loaded`; rebuild it instead.
 
 ### 3. Python environment (Python 3.14)
 
 ```bash
-cd rail-energy-saving-rl-model
+cd uzrail-energy-saving-rl-model
 uv sync          # creates .venv from uv.lock
 ```
 
@@ -249,7 +253,7 @@ tagged `policy-vX.Y.Z`, so they stay apart from code releases. The inference ser
 downloads them when its Docker image is built:
 
 ```
-https://github.com/newuu-se/rail-energy-saving-rl-model/releases/download/policy-v1.0.0/erl-policies.tar.gz
+https://github.com/newuu-se/uzrail-energy-saving-rl-model/releases/download/policy-v1.0.0/erl-policies.tar.gz
 ```
 
 The asset `erl-policies.tar.gz` contains these files:
