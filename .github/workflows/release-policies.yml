@@ -35,7 +35,7 @@ jobs:
       - if: steps.version.outputs.released == 'false'
         uses: actions/setup-python@v5
         with:
-          python-version-file: .python-version
+          python-version: "3.14"
       - if: steps.version.outputs.released == 'false'
         name: Install torch (CPU) and tianshou
         run: |
